@@ -1,0 +1,1151 @@
+import {act, fireEvent, screen, waitFor, within} from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import type {AutopilotSettings, AutopilotState, AutopilotTopic} from '@/api/autopilot';
+import {AppShell} from '@/components/layout/AppShell';
+import {apiError, installFakeApi, job, user, withBasics, type FakeApi} from '@/test/fakeApi';
+import {CHANNEL, EXPIRED, openAt, polyfillDialog} from '@/test/f7';
+import {AutopilotPage, localHour} from './AutopilotPage';
+
+// The daily autopilot's screen (backend docs/AUTOPILOT.md: "Screen: /app/autopilot", API L1-L8).
+// The backend is the fake `fetch` from src/test/fakeApi.ts.
+
+let api: FakeApi;
+let server: AutopilotState;
+let confirm: ReturnType<typeof vi.fn>;
+
+const SETTINGS: AutopilotSettings = {
+  enabled: false,
+  mode: 'approve',
+  runHourUtc: 17,
+  rotation: {'0': 'football', '1': 'f1', '2': 'football', '3': 'cricket', '4': 'football', '5': 'f1', '6': 'football'},
+  tone: 'storytelling',
+  targetSeconds: 30,
+  visibility: 'public',
+  lastRunOn: null,
+};
+
+function topic(n: number, over: Partial<AutopilotTopic> = {}): AutopilotTopic {
+  return {
+    id: `t${n}`,
+    category: 'football',
+    subject: `Legend ${n}`,
+    angle: `The story of legend ${n}`,
+    status: 'queued',
+    projectId: null,
+    error: null,
+    runOn: null,
+    video: null,
+    url: null,
+    title: null,
+    ...over,
+  };
+}
+
+const PELE = topic(1, {subject: 'Pelé', angle: 'Three World Cups by the age of 29'});
+const SENNA = topic(2, {category: 'f1', subject: 'Ayrton Senna', angle: 'The opening lap at Donington in 1993'});
+const SACHIN = topic(3, {category: 'cricket', subject: 'Sachin Tendulkar', angle: 'A hundred international hundreds'});
+
+const aRun = (n: number, status: AutopilotTopic['status'], over: Partial<AutopilotTopic> = {}) =>
+  topic(n, {status, projectId: `p${n}`, runOn: `2026-11-${String(20 + n).padStart(2, '0')}`, ...over});
+
+const waitingRun = (over: Partial<AutopilotTopic> = {}) =>
+  aRun(7, 'awaiting_approval', {
+    subject: 'Pelé',
+    angle: 'Three World Cups by the age of 29',
+    title: 'Pelé: three World Cups',
+    video: {url: '/media/r7.mp4', downloadUrl: '/media/r7.mp4?download', durationSeconds: 29, sizeBytes: 1000},
+    ...over,
+  });
+
+function setup(over: {settings?: Partial<AutopilotSettings>; queue?: AutopilotTopic[]; runs?: AutopilotTopic[]; connected?: boolean | 'expired'} = {}) {
+  api = installFakeApi();
+  server = {settings: {...SETTINGS, ...over.settings}, queue: over.queue ?? [], runs: over.runs ?? []};
+  const youtube = over.connected === 'expired' ? EXPIRED : over.connected === false ? null : CHANNEL;
+  withBasics(api, {me: user({connections: {youtube, instagram: null}})});
+  api.on('GET /autopilot', () => ({body: server}));
+  api.on('PATCH /autopilot', (req) => {
+    const {rotation, ...rest} = req.body;
+    server = {...server, settings: {...server.settings, ...rest, rotation: {...server.settings.rotation, ...rotation}}};
+    return {body: server};
+  });
+}
+
+const open = () => openAt('/app/autopilot', [{path: '/app/autopilot', element: <AutopilotPage />}]);
+const loaded = () => screen.findByRole('heading', {name: 'Autopilot'});
+const panel = () => screen.getByRole('complementary', {name: 'Autopilot settings'});
+const queueSection = () => screen.getByRole('region', {name: /Topic queue/});
+const runsSection = () => screen.getByRole('region', {name: 'Runs'});
+const waitingSection = () => screen.getByRole('region', {name: 'Waiting for you'});
+const patches = () => api.calls('PATCH /autopilot').map((r) => r.body);
+const reads = () => api.calls('GET /autopilot').length;
+const chip = (name: string | RegExp) => within(panel()).getByRole('button', {name});
+const runNow = () => within(panel()).getByRole('button', {name: /Make the next one now/});
+
+beforeEach(() => {
+  polyfillDialog();
+  confirm = vi.fn(() => true);
+  vi.stubGlobal('confirm', confirm);
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+// ---------------------------------------------------------------- the page's states
+
+describe('autopilot: what the page shows', () => {
+  it('off, connected, with an empty queue and no runs', async () => {
+    setup();
+    open();
+    await loaded();
+
+    expect(screen.getByText(/One Reel a day about a sports legend/)).toBeInTheDocument();
+    expect(within(panel()).getByRole('heading', {name: 'Autopilot is off'})).toBeInTheDocument();
+    expect(within(panel()).getByText('Nothing is made until you turn it on')).toBeInTheDocument();
+    expect(within(panel()).getByRole('button', {name: 'Turn on'})).toBeEnabled();
+    expect(within(panel()).queryByText(/Connect your YouTube channel first/)).not.toBeInTheDocument();
+
+    expect(within(queueSection()).getByRole('heading', {name: 'Topic queue (0)'})).toBeInTheDocument();
+    expect(within(queueSection()).getByText(/The queue is empty\. Let the AI suggest two weeks of legends, or add your own below\./)).toBeInTheDocument();
+    expect(within(queueSection()).queryByRole('list')).not.toBeInTheDocument();
+
+    expect(screen.queryByRole('region', {name: 'Runs'})).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', {name: 'Waiting for you'})).not.toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('on: says so, with the daily time in the viewer’s own time zone', async () => {
+    setup({settings: {enabled: true, runHourUtc: 9}});
+    open();
+    await loaded();
+
+    expect(within(panel()).getByRole('heading', {name: 'Autopilot is on'})).toBeInTheDocument();
+    expect(within(panel()).getByText(`Next Reel daily at ${localHour(9)} your time`)).toBeInTheDocument();
+    expect(within(panel()).getByRole('button', {name: 'Turn off'})).toBeInTheDocument();
+    expect(within(panel()).queryByText('Nothing is made until you turn it on')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['no channel', false as const],
+    ['a channel that needs reconnecting', 'expired' as const],
+  ])('with %s: points to the YouTube settings', async (_name, connected) => {
+    setup({connected});
+    open();
+    await loaded();
+
+    const notice = await within(panel()).findByText(/Connect your YouTube channel first/);
+    expect(within(notice).getByRole('link', {name: 'Settings'})).toHaveAttribute('href', '/app/settings?tab=youtube');
+  });
+
+  it('shows the saved settings on the controls', async () => {
+    setup({settings: {mode: 'auto', runHourUtc: 6, targetSeconds: 60, visibility: 'unlisted', rotation: {...SETTINGS.rotation, '3': 'f1'}}});
+    open();
+    await loaded();
+
+    expect(chip('Fully automatic')).toHaveAttribute('aria-pressed', 'true');
+    expect(chip('I approve each one')).toHaveAttribute('aria-pressed', 'false');
+    expect(within(panel()).getByText('Each Reel is published as soon as it is made.')).toBeInTheDocument();
+    expect(within(panel()).getByLabelText('Daily time')).toHaveValue('6');
+    expect(within(panel()).getByLabelText('Thu: sport')).toHaveValue('f1');
+    expect(within(panel()).getByLabelText('Mon: sport')).toHaveValue('football');
+    expect(chip('60 s')).toHaveAttribute('aria-pressed', 'true');
+    expect(chip('30 s')).toHaveAttribute('aria-pressed', 'false');
+    expect(chip('unlisted')).toHaveAttribute('aria-pressed', 'true');
+    expect(chip('public')).toHaveAttribute('aria-pressed', 'false');
+  });
+
+  it('approve mode explains why, and the week says its days are UTC days', async () => {
+    setup();
+    open();
+    await loaded();
+
+    expect(chip('I approve each one')).toHaveAttribute('aria-pressed', 'true');
+    expect(within(panel()).getByText(/Each Reel waits here until you press Publish\. Best while facts about real people need a check\./)).toBeInTheDocument();
+    expect(within(panel()).getByRole('group', {name: 'Week (days in UTC)'})).toBeInTheDocument();
+    expect(['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => (within(panel()).getByLabelText(`${d}: sport`) as HTMLSelectElement).value)).toEqual([
+      'football',
+      'f1',
+      'football',
+      'cricket',
+      'football',
+      'f1',
+      'football',
+    ]);
+    const hours = within(within(panel()).getByLabelText('Daily time')).getAllByRole('option');
+    expect(hours).toHaveLength(24);
+    expect(hours[17]).toHaveTextContent(`${localHour(17)} (17:00 UTC)`);
+    expect(hours[0]).toHaveTextContent('(00:00 UTC)');
+  });
+
+  it('lists the queue in order, with each topic’s sport and story', async () => {
+    setup({queue: [PELE, SENNA, SACHIN]});
+    open();
+    await loaded();
+
+    expect(within(queueSection()).getByRole('heading', {name: 'Topic queue (3)'})).toBeInTheDocument();
+    const rows = within(within(queueSection()).getByRole('list')).getAllByRole('listitem');
+    expect(rows.map((r) => r.textContent)).toEqual([
+      expect.stringMatching(/^1Pelé · FootballThree World Cups by the age of 29/),
+      expect.stringMatching(/^2Ayrton Senna · Formula 1The opening lap at Donington in 1993/),
+      expect.stringMatching(/^3Sachin Tendulkar · CricketA hundred international hundreds/),
+    ]);
+    expect(within(queueSection()).queryByText(/The queue is empty/)).not.toBeInTheDocument();
+    expect(within(rows[1]).getByRole('button', {name: 'Remove Ayrton Senna'})).toBeInTheDocument();
+  });
+
+  it('a waiting Reel: its video, title, story, Publish, Skip and the way to edit it', async () => {
+    setup({runs: [waitingRun()]});
+    open();
+    await loaded();
+
+    const card = within(waitingSection()).getByRole('listitem');
+    const video = within(card).getByLabelText('Video about Pelé');
+    expect(video.tagName).toBe('VIDEO');
+    expect(video).toHaveAttribute('src', '/media/r7.mp4');
+    expect(video).toHaveAttribute('controls');
+    expect(within(card).getByText('Pelé: three World Cups')).toBeInTheDocument();
+    expect(within(card).getByText('Pelé · Three World Cups by the age of 29')).toBeInTheDocument();
+    expect(within(card).getByText('Watch it and check the facts before publishing.')).toBeInTheDocument();
+    expect(within(card).getByRole('button', {name: 'Publish'})).toBeEnabled();
+    expect(within(card).getByRole('button', {name: 'Skip'})).toBeEnabled();
+    expect(within(card).getByRole('link', {name: 'Edit the Reel'})).toHaveAttribute('href', '/app/p/p7/edit');
+    expect(within(card).queryByRole('alert')).not.toBeInTheDocument();
+    // A waiting Reel is not repeated in the runs list.
+    expect(screen.queryByRole('region', {name: 'Runs'})).not.toBeInTheDocument();
+  });
+
+  it('a waiting Reel that could not be published says why (AP-3)', async () => {
+    setup({runs: [waitingRun({error: 'Your YouTube connection has expired. Connect YouTube again, then try again.'})]});
+    open();
+    await loaded();
+
+    expect(within(waitingSection()).getByRole('alert')).toHaveTextContent('Your YouTube connection has expired. Connect YouTube again, then try again.');
+    expect(within(waitingSection()).getByRole('button', {name: 'Publish'})).toBeEnabled();
+  });
+
+  it('a waiting Reel with no title or video yet shows the legend’s name and no player', async () => {
+    setup({runs: [waitingRun({title: null, video: null, projectId: null})]});
+    open();
+    await loaded();
+
+    const card = within(waitingSection()).getByRole('listitem');
+    expect(within(card).getByText('Pelé')).toBeInTheDocument();
+    expect(within(card).queryByLabelText('Video about Pelé')).not.toBeInTheDocument();
+    expect(within(card).queryByRole('link', {name: 'Edit the Reel'})).not.toBeInTheDocument();
+  });
+
+  it('several Reels can wait at once (AP-5)', async () => {
+    setup({runs: [waitingRun(), waitingRun({id: 't8', subject: 'Ayrton Senna', title: 'Senna in the rain', projectId: 'p8'})]});
+    open();
+    await loaded();
+
+    expect(within(waitingSection()).getAllByRole('button', {name: 'Publish'})).toHaveLength(2);
+    expect(within(waitingSection()).getByLabelText('Video about Ayrton Senna')).toBeInTheDocument();
+  });
+
+  it('the runs list: each status, its date, its reason and its link', async () => {
+    setup({
+      runs: [
+        aRun(5, 'running', {subject: 'Zico'}),
+        aRun(4, 'publishing', {subject: 'Garrincha', title: 'Garrincha, the little bird'}),
+        aRun(3, 'published', {subject: 'Jim Clark', title: 'Clark at Indianapolis', url: 'https://youtube.com/shorts/abc'}),
+        aRun(2, 'skipped', {subject: 'Shane Warne', title: 'The ball of the century'}),
+        aRun(1, 'failed', {subject: 'Niki Lauda', error: 'This needs 2 credits; you have 1.'}),
+        aRun(0, 'failed', {subject: 'No project', projectId: null, runOn: null, error: 'This needs 1 credits; you have 0.'}),
+      ],
+    });
+    open();
+    await loaded();
+
+    const rows = within(runsSection()).getAllByRole('listitem');
+    expect(rows).toHaveLength(6);
+    const [running, publishing, published, skipped, failed, noProject] = rows;
+
+    expect(running).toHaveTextContent('2026-11-25');
+    expect(running).toHaveTextContent('Zico');
+    expect(running).toHaveTextContent('The story of legend 5');
+    expect(running).toHaveTextContent('Being made');
+    expect(within(running).getByRole('link', {name: 'Open'})).toHaveAttribute('href', '/app/p/p5/edit');
+    expect(within(running).getByRole('button', {name: 'Stop'})).toBeInTheDocument();
+
+    expect(publishing).toHaveTextContent('Garrincha, the little bird');
+    expect(publishing).toHaveTextContent('Publishing');
+
+    expect(published).toHaveTextContent('Clark at Indianapolis');
+    expect(published).toHaveTextContent('Published');
+    const link = within(published).getByRole('link', {name: 'Open Clark at Indianapolis on YouTube'});
+    expect(link).toHaveAttribute('href', 'https://youtube.com/shorts/abc');
+    expect(link).toHaveAttribute('target', '_blank');
+    expect(link).toHaveAttribute('rel', expect.stringContaining('noreferrer'));
+    expect(within(published).queryByRole('button')).not.toBeInTheDocument();
+
+    expect(skipped).toHaveTextContent('Skipped');
+    expect(within(skipped).getByRole('link', {name: 'Open'})).toHaveAttribute('href', '/app/p/p2/edit');
+    expect(within(skipped).getByRole('button', {name: 'Remove Shane Warne from the list'})).toBeInTheDocument();
+
+    expect(failed).toHaveTextContent('Failed');
+    expect(failed).toHaveTextContent('This needs 2 credits; you have 1.');
+    expect(failed).not.toHaveTextContent('The story of legend 1');
+    expect(within(failed).getByRole('link', {name: 'Open'})).toHaveAttribute('href', '/app/p/p1/edit');
+    expect(within(failed).getByRole('button', {name: 'Remove Niki Lauda from the list'})).toBeInTheDocument();
+
+    // Failed before a project existed: the reason, and nothing to open.
+    expect(noProject).toHaveTextContent('This needs 1 credits; you have 0.');
+    expect(within(noProject).queryByRole('link')).not.toBeInTheDocument();
+
+    // Only a run still being made can be stopped.
+    expect(within(runsSection()).getAllByRole('button', {name: 'Stop'})).toHaveLength(1);
+  });
+
+  it('when the autopilot can’t be loaded, says why and shows nothing else', async () => {
+    api = installFakeApi();
+    withBasics(api);
+    api.on('GET /autopilot', () => apiError(500, 'internal_error', 'Something went wrong on our side. Please try again.'));
+    open();
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Something went wrong on our side. Please try again.');
+    expect(screen.queryByRole('button', {name: 'Turn on'})).not.toBeInTheDocument();
+  });
+});
+
+// ---------------------------------------------------------------- on and off
+
+describe('autopilot: turning it on and off', () => {
+  it('Turn on sends enabled: true and the page says it is on', async () => {
+    setup();
+    open();
+    await loaded();
+
+    await userEvent.click(within(panel()).getByRole('button', {name: 'Turn on'}));
+
+    expect(await within(panel()).findByRole('heading', {name: 'Autopilot is on'})).toBeInTheDocument();
+    expect(patches()).toEqual([{enabled: true}]);
+    expect(within(panel()).getByRole('button', {name: 'Turn off'})).toBeInTheDocument();
+  });
+
+  it('Turn off sends enabled: false', async () => {
+    setup({settings: {enabled: true}});
+    open();
+    await loaded();
+
+    await userEvent.click(within(panel()).getByRole('button', {name: 'Turn off'}));
+
+    expect(await within(panel()).findByRole('heading', {name: 'Autopilot is off'})).toBeInTheDocument();
+    expect(patches()).toEqual([{enabled: false}]);
+  });
+
+  it('without a channel the server refuses (409 not_connected): the reason shows and it stays off', async () => {
+    setup({connected: false});
+    api.on('PATCH /autopilot', () => apiError(409, 'not_connected', 'Connect your YouTube channel before turning the autopilot on.'));
+    open();
+    await loaded();
+
+    await userEvent.click(within(panel()).getByRole('button', {name: 'Turn on'}));
+
+    expect(await within(panel()).findByRole('alert')).toHaveTextContent('Connect your YouTube channel before turning the autopilot on.');
+    expect(within(panel()).getByRole('heading', {name: 'Autopilot is off'})).toBeInTheDocument();
+    expect(within(panel()).getByRole('button', {name: 'Turn on'})).toBeEnabled();
+    expect(patches()).toEqual([{enabled: true}]);
+  });
+
+  it('the button is busy while the change is being saved, so it can’t be sent twice', async () => {
+    setup();
+    let answer: () => void = () => {};
+    api.on('PATCH /autopilot', () => new Promise((resolve) => (answer = () => resolve({body: {...server, settings: {...server.settings, enabled: true}}}))));
+    open();
+    await loaded();
+
+    await userEvent.click(within(panel()).getByRole('button', {name: 'Turn on'}));
+    const busy = within(panel()).getByRole('button', {name: 'Turn on'});
+    expect(busy).toBeDisabled();
+    expect(busy).toHaveAttribute('aria-busy', 'true');
+    await userEvent.click(busy);
+    expect(patches()).toHaveLength(1);
+
+    await act(async () => answer());
+    expect(await within(panel()).findByRole('button', {name: 'Turn off'})).toBeEnabled();
+  });
+});
+
+// ---------------------------------------------------------------- settings
+
+describe('autopilot: each setting sends its own PATCH', () => {
+  it('Fully automatic asks first, then sends mode: auto', async () => {
+    setup();
+    open();
+    await loaded();
+
+    await userEvent.click(chip('Fully automatic'));
+
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(confirm.mock.calls[0][0]).toMatch(/without your check/i);
+    await waitFor(() => expect(chip('Fully automatic')).toHaveAttribute('aria-pressed', 'true'));
+    expect(patches()).toEqual([{mode: 'auto'}]);
+    expect(within(panel()).getByText('Each Reel is published as soon as it is made.')).toBeInTheDocument();
+  });
+
+  it('declining the question leaves it on approve and sends nothing', async () => {
+    setup();
+    confirm.mockReturnValue(false);
+    open();
+    await loaded();
+
+    await userEvent.click(chip('Fully automatic'));
+
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(patches()).toEqual([]);
+    expect(chip('I approve each one')).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('already automatic: pressing it again neither asks nor sends', async () => {
+    setup({settings: {mode: 'auto'}});
+    open();
+    await loaded();
+
+    await userEvent.click(chip('Fully automatic'));
+
+    expect(confirm).not.toHaveBeenCalled();
+    expect(patches()).toEqual([]);
+  });
+
+  it('back to approving needs no question', async () => {
+    setup({settings: {mode: 'auto'}});
+    open();
+    await loaded();
+
+    await userEvent.click(chip('I approve each one'));
+
+    await waitFor(() => expect(chip('I approve each one')).toHaveAttribute('aria-pressed', 'true'));
+    expect(confirm).not.toHaveBeenCalled();
+    expect(patches()).toEqual([{mode: 'approve'}]);
+  });
+
+  it('the daily time sends the UTC hour as a number', async () => {
+    setup();
+    open();
+    await loaded();
+
+    await userEvent.selectOptions(within(panel()).getByLabelText('Daily time'), '6');
+
+    await waitFor(() => expect(within(panel()).getByLabelText('Daily time')).toHaveValue('6'));
+    expect(patches()).toEqual([{runHourUtc: 6}]);
+    await userEvent.selectOptions(within(panel()).getByLabelText('Daily time'), '0');
+    await waitFor(() => expect(patches()).toEqual([{runHourUtc: 6}, {runHourUtc: 0}]));
+  });
+
+  it.each([
+    ['Mon', '0', 'cricket'],
+    ['Thu', '3', 'f1'],
+    ['Sun', '6', 'cricket'],
+  ])('%s’s sport sends only that day of the rotation', async (day, key, sport) => {
+    setup();
+    open();
+    await loaded();
+
+    await userEvent.selectOptions(within(panel()).getByLabelText(`${day}: sport`), sport);
+
+    await waitFor(() => expect(within(panel()).getByLabelText(`${day}: sport`)).toHaveValue(sport));
+    expect(patches()).toEqual([{rotation: {[key]: sport}}]);
+  });
+
+  it('each day offers the three sports by name', async () => {
+    setup();
+    open();
+    await loaded();
+
+    const options = within(within(panel()).getByLabelText('Sat: sport')).getAllByRole('option');
+    expect(options.map((o) => [o.textContent, (o as HTMLOptionElement).value])).toEqual([
+      ['Football', 'football'],
+      ['Formula 1', 'f1'],
+      ['Cricket', 'cricket'],
+    ]);
+  });
+
+  it.each([15, 60])('the length chip sends targetSeconds: %i', async (seconds) => {
+    setup();
+    open();
+    await loaded();
+
+    await userEvent.click(chip(`${seconds} s`));
+
+    await waitFor(() => expect(chip(`${seconds} s`)).toHaveAttribute('aria-pressed', 'true'));
+    expect(patches()).toEqual([{targetSeconds: seconds}]);
+  });
+
+  it.each(['unlisted', 'private'] as const)('the visibility chip sends visibility: %s', async (visibility) => {
+    setup();
+    open();
+    await loaded();
+
+    await userEvent.click(chip(visibility));
+
+    await waitFor(() => expect(chip(visibility)).toHaveAttribute('aria-pressed', 'true'));
+    expect(patches()).toEqual([{visibility}]);
+  });
+
+  it('a setting the server refuses shows the reason and keeps the saved value', async () => {
+    setup();
+    api.on('PATCH /autopilot', () => apiError(400, 'validation_error', 'Some details need another look.', {fields: {runHourUtc: 'Choose an hour from 0 to 23'}}));
+    open();
+    await loaded();
+
+    await userEvent.selectOptions(within(panel()).getByLabelText('Daily time'), '6');
+
+    expect(await within(panel()).findByRole('alert')).toHaveTextContent('Choose an hour from 0 to 23');
+    expect(within(panel()).getByLabelText('Daily time')).toHaveValue('17');
+  });
+});
+
+// ---------------------------------------------------------------- suggestions
+
+describe('autopilot: Suggest two weeks', () => {
+  const suggestButton = () => within(queueSection()).getByRole('button', {name: /Suggest two weeks/});
+
+  it('starts the job, polls it, then says how many topics were added and shows them', async () => {
+    setup();
+    let polls = 0;
+    api.on('POST /autopilot/topics/suggest', () => ({status: 202, body: {job: job({id: 'j-topics', type: 'autopilot_topics' as never})}}));
+    api.on('GET /jobs/:id', () => {
+      polls += 1;
+      if (polls < 2) return {body: {job: job({id: 'j-topics', state: 'running', progress: 10})}};
+      server = {...server, queue: [PELE, SENNA, SACHIN]};
+      return {body: {job: job({id: 'j-topics', state: 'succeeded', progress: 100, output: {added: 3}})}};
+    });
+    vi.useFakeTimers({shouldAdvanceTime: true});
+    const press = userEvent.setup({advanceTimers: vi.advanceTimersByTime});
+    open();
+    await loaded();
+
+    await press.click(suggestButton());
+    await waitFor(() => expect(api.calls('GET /jobs/:id')).toHaveLength(1));
+    expect(suggestButton()).toBeDisabled();
+    expect(suggestButton()).toHaveAttribute('aria-busy', 'true');
+    expect(screen.queryByText(/topics added/)).not.toBeInTheDocument();
+
+    await act(() => vi.advanceTimersByTimeAsync(2500));
+
+    expect(await within(queueSection()).findByRole('status')).toHaveTextContent('3 topics added. Remove any you don\'t want.');
+    expect(api.calls('POST /autopilot/topics/suggest')).toHaveLength(1);
+    expect(api.calls('POST /autopilot/topics/suggest')[0].body).toBeUndefined();
+    expect(api.calls('GET /jobs/:id').map((r) => r.path)).toEqual(['/jobs/j-topics', '/jobs/j-topics']);
+    // The queue is read again and lists the new topics.
+    expect(await within(queueSection()).findByText('Ayrton Senna')).toBeInTheDocument();
+    expect(within(queueSection()).getByRole('heading', {name: 'Topic queue (3)'})).toBeInTheDocument();
+    expect(suggestButton()).toBeEnabled();
+  });
+
+  it.each([
+    [1, '1 topic added. Remove any you don\'t want.'],
+    [14, '14 topics added. Remove any you don\'t want.'],
+  ])('%i added reads "%s"', async (added, sentence) => {
+    setup();
+    api.on('POST /autopilot/topics/suggest', () => ({status: 202, body: {job: job({id: 'j-topics'})}}));
+    api.on('GET /jobs/:id', () => ({body: {job: job({id: 'j-topics', state: 'succeeded', output: {added}})}}));
+    open();
+    await loaded();
+
+    await userEvent.click(suggestButton());
+
+    expect(await within(queueSection()).findByRole('status')).toHaveTextContent(sentence);
+  });
+
+  it('nothing new came back: does not invite the creator to remove topics that were not added', async () => {
+    setup({queue: [PELE]});
+    api.on('POST /autopilot/topics/suggest', () => ({status: 202, body: {job: job({id: 'j-topics'})}}));
+    api.on('GET /jobs/:id', () => ({body: {job: job({id: 'j-topics', state: 'succeeded', output: {added: 0}})}}));
+    open();
+    await loaded();
+
+    await userEvent.click(suggestButton());
+
+    const said = await within(queueSection()).findByRole('status');
+    expect(said).not.toHaveTextContent('Remove any you don\'t want');
+  });
+
+  it('a failed job shows the job’s reason and adds nothing', async () => {
+    setup({queue: [PELE]});
+    api.on('POST /autopilot/topics/suggest', () => ({status: 202, body: {job: job({id: 'j-topics'})}}));
+    api.on('GET /jobs/:id', () => ({
+      body: {job: job({id: 'j-topics', state: 'failed', error: {code: 'provider_failed', message: 'The AI service didn’t answer properly. Please try again.'}})},
+    }));
+    open();
+    await loaded();
+
+    await userEvent.click(suggestButton());
+
+    expect(await within(queueSection()).findByRole('alert')).toHaveTextContent('The AI service didn’t answer properly. Please try again.');
+    expect(within(queueSection()).queryByRole('status')).not.toBeInTheDocument();
+    expect(within(queueSection()).getByRole('heading', {name: 'Topic queue (1)'})).toBeInTheDocument();
+    expect(suggestButton()).toBeEnabled();
+  });
+
+  it('a failed job with no message gets a plain one', async () => {
+    setup();
+    api.on('POST /autopilot/topics/suggest', () => ({status: 202, body: {job: job({id: 'j-topics'})}}));
+    api.on('GET /jobs/:id', () => ({body: {job: job({id: 'j-topics', state: 'failed'})}}));
+    open();
+    await loaded();
+
+    await userEvent.click(suggestButton());
+
+    expect(await within(queueSection()).findByRole('alert')).toHaveTextContent('No topics came back. Please try again.');
+  });
+
+  it('a refusal to start (no language model) shows the server’s reason and polls nothing', async () => {
+    setup();
+    api.on('POST /autopilot/topics/suggest', () => apiError(503, 'provider_unavailable', 'The AI service is not available right now. Please try again later.'));
+    open();
+    await loaded();
+
+    await userEvent.click(suggestButton());
+
+    expect(await within(queueSection()).findByRole('alert')).toHaveTextContent('The AI service is not available right now. Please try again later.');
+    expect(api.calls('GET /jobs/:id')).toHaveLength(0);
+  });
+
+  it('pressing it again after an error clears the error', async () => {
+    setup();
+    let fail = true;
+    api.on('POST /autopilot/topics/suggest', () => ({status: 202, body: {job: job({id: 'j-topics'})}}));
+    api.on('GET /jobs/:id', () => ({body: {job: fail ? job({id: 'j-topics', state: 'failed'}) : job({id: 'j-topics', state: 'succeeded', output: {added: 2}})}}));
+    open();
+    await loaded();
+
+    await userEvent.click(suggestButton());
+    await within(queueSection()).findByRole('alert');
+    fail = false;
+    await userEvent.click(suggestButton());
+
+    expect(await within(queueSection()).findByRole('status')).toHaveTextContent('2 topics added');
+    expect(within(queueSection()).queryByRole('alert')).not.toBeInTheDocument();
+  });
+});
+
+// ---------------------------------------------------------------- add and remove
+
+describe('autopilot: adding and removing topics', () => {
+  const legend = () => within(queueSection()).getByLabelText('Legend');
+  const story = () => within(queueSection()).getByLabelText('The story, in one line');
+  const sport = () => within(queueSection()).getByLabelText('Sport');
+  const addButton = () => within(queueSection()).getByRole('button', {name: 'Add to the queue'});
+  const adds = () => api.calls('POST /autopilot/topics').map((r) => r.body);
+
+  function withAdding() {
+    api.on('POST /autopilot/topics', (req) => {
+      server = {...server, queue: [...server.queue, topic(90 + server.queue.length, req.body)]};
+      return {status: 201, body: server};
+    });
+  }
+
+  it('needs both the legend and the story: until then nothing can be sent', async () => {
+    setup();
+    withAdding();
+    open();
+    await loaded();
+
+    expect(addButton()).toBeDisabled();
+    await userEvent.type(legend(), 'Ayrton Senna');
+    expect(addButton()).toBeDisabled();
+    await userEvent.clear(legend());
+    await userEvent.type(story(), 'Donington 1993');
+    expect(addButton()).toBeDisabled();
+    await userEvent.type(legend(), '   ');
+    expect(addButton()).toBeDisabled();
+    // Enter in a field doesn't get round it.
+    await userEvent.type(story(), '{Enter}');
+    expect(adds()).toEqual([]);
+  });
+
+  it('the fields stop at the lengths the API accepts', async () => {
+    setup();
+    open();
+    await loaded();
+
+    expect(legend()).toHaveAttribute('maxLength', '80');
+    expect(story()).toHaveAttribute('maxLength', '160');
+    expect(within(sport()).getAllByRole('option').map((o) => o.textContent)).toEqual(['Football', 'Formula 1', 'Cricket']);
+    expect(sport()).toHaveValue('football');
+  });
+
+  it('adds the trimmed topic with the chosen sport, lists it and empties the form', async () => {
+    setup({queue: [PELE]});
+    withAdding();
+    open();
+    await loaded();
+
+    await userEvent.selectOptions(sport(), 'f1');
+    await userEvent.type(legend(), '  Ayrton Senna ');
+    await userEvent.type(story(), ' The opening lap at Donington in 1993  ');
+    await userEvent.click(addButton());
+
+    expect(await within(queueSection()).findByRole('heading', {name: 'Topic queue (2)'})).toBeInTheDocument();
+    expect(adds()).toEqual([{category: 'f1', subject: 'Ayrton Senna', angle: 'The opening lap at Donington in 1993'}]);
+    expect(within(queueSection()).getByText('Ayrton Senna')).toBeInTheDocument();
+    await waitFor(() => expect(legend()).toHaveValue(''));
+    expect(story()).toHaveValue('');
+    expect(sport()).toHaveValue('f1');
+    expect(reads()).toBe(1); // the answer is the new state; nothing is read again
+  });
+
+  it('Enter in the story field adds it too', async () => {
+    setup();
+    withAdding();
+    open();
+    await loaded();
+
+    await userEvent.type(legend(), 'Pelé');
+    await userEvent.type(story(), 'Three World Cups{Enter}');
+
+    await waitFor(() => expect(adds()).toEqual([{category: 'football', subject: 'Pelé', angle: 'Three World Cups'}]));
+  });
+
+  it('a repeat or a full queue (409 not_added): the reason is announced and what was typed stays', async () => {
+    setup({queue: [PELE]});
+    api.on('POST /autopilot/topics', () => apiError(409, 'not_added', 'That topic is already in the queue, or the queue is full.'));
+    open();
+    await loaded();
+
+    await userEvent.type(legend(), 'Pelé');
+    await userEvent.type(story(), 'Three World Cups by the age of 29');
+    await userEvent.click(addButton());
+
+    expect(await within(queueSection()).findByRole('alert')).toHaveTextContent('That topic is already in the queue, or the queue is full.');
+    expect(legend()).toHaveValue('Pelé');
+    expect(story()).toHaveValue('Three World Cups by the age of 29');
+    expect(within(queueSection()).getByRole('heading', {name: 'Topic queue (1)'})).toBeInTheDocument();
+  });
+
+  it('a field the server refuses shows that field’s message', async () => {
+    setup();
+    api.on('POST /autopilot/topics', () => apiError(400, 'validation_error', 'Some details need another look.', {fields: {subject: 'Remove line breaks and other special characters'}}));
+    open();
+    await loaded();
+
+    await userEvent.type(legend(), 'Pelé');
+    await userEvent.type(story(), 'A story');
+    await userEvent.click(addButton());
+
+    expect(await within(queueSection()).findByRole('alert')).toHaveTextContent('Remove line breaks and other special characters');
+  });
+
+  it('Remove deletes that topic and the queue is read again', async () => {
+    setup({queue: [PELE, SENNA, SACHIN]});
+    api.on('DELETE /autopilot/topics/:id', (_req, {id}) => {
+      server = {...server, queue: server.queue.filter((t) => t.id !== id)};
+      return {status: 204};
+    });
+    open();
+    await loaded();
+
+    await userEvent.click(within(queueSection()).getByRole('button', {name: 'Remove Ayrton Senna'}));
+
+    expect(await within(queueSection()).findByRole('heading', {name: 'Topic queue (2)'})).toBeInTheDocument();
+    expect(api.calls('DELETE /autopilot/topics/:id').map((r) => r.path)).toEqual(['/autopilot/topics/t2']);
+    expect(within(queueSection()).queryByText('Ayrton Senna')).not.toBeInTheDocument();
+    expect(within(queueSection()).getByText('Pelé')).toBeInTheDocument();
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it('a removal that fails says so and the topic stays', async () => {
+    setup({queue: [PELE]});
+    api.on('DELETE /autopilot/topics/:id', () => apiError(404, 'not_found', "We couldn't find that."));
+    open();
+    await loaded();
+
+    await userEvent.click(within(queueSection()).getByRole('button', {name: 'Remove Pelé'}));
+
+    expect(await within(queueSection()).findByRole('alert')).toHaveTextContent("We couldn't find that.");
+    expect(within(queueSection()).getByText('Pelé')).toBeInTheDocument();
+  });
+});
+
+// ---------------------------------------------------------------- run now
+
+describe('autopilot: Make the next one now', () => {
+  it('is disabled while the queue is empty', async () => {
+    setup();
+    open();
+    await loaded();
+
+    expect(runNow()).toBeDisabled();
+    await userEvent.click(runNow());
+    expect(api.calls('POST /autopilot/run')).toHaveLength(0);
+    expect(within(panel()).getByText('Uses credits like any Reel: about 5 to 7 for 30 seconds.')).toBeInTheDocument();
+  });
+
+  it('starts the next topic: it leaves the queue and shows as being made', async () => {
+    setup({queue: [PELE, SENNA]});
+    api.on('POST /autopilot/run', () => {
+      server = {...server, queue: [SENNA], runs: [{...PELE, status: 'running', projectId: 'p1', runOn: '2026-11-28'}]};
+      return {status: 202, body: server};
+    });
+    open();
+    await loaded();
+
+    expect(runNow()).toBeEnabled();
+    await userEvent.click(runNow());
+
+    const row = await within(await screen.findByRole('region', {name: 'Runs'})).findByRole('listitem');
+    expect(row).toHaveTextContent('Pelé');
+    expect(row).toHaveTextContent('Being made');
+    expect(within(queueSection()).getByRole('heading', {name: 'Topic queue (1)'})).toBeInTheDocument();
+    expect(api.calls('POST /autopilot/run')).toHaveLength(1);
+    expect(api.calls('POST /autopilot/run')[0].body).toBeUndefined();
+  });
+
+  it.each([
+    ['one is already being made', apiError(409, 'not_started', 'A Reel is already being made. Wait for it to finish.'), 'A Reel is already being made. Wait for it to finish.'],
+    ['the topic failed at the start', apiError(409, 'not_started', 'This needs 1 credits; you have 0.'), 'This needs 1 credits; you have 0.'],
+    ['the queue emptied meanwhile', apiError(409, 'queue_empty', 'The queue is empty. Add or suggest topics first.'), 'The queue is empty. Add or suggest topics first.'],
+    ['the email is not verified', apiError(403, 'email_not_verified', 'Verify your email address to do this.'), 'Verify your email address to do this.'],
+    [
+      'there are not enough credits',
+      apiError(402, 'insufficient_credits', 'This needs 1 credits; you have 0.', {needed: 1, balance: 0, resetsAt: '2026-12-01T00:00:00Z'}),
+      /^This needs 1 credit and you have 0\. Your credits renew on /,
+    ],
+  ])('when %s, the reason shows under the button', async (_name, refusal, text) => {
+    setup({queue: [PELE]});
+    api.on('POST /autopilot/run', () => refusal);
+    open();
+    await loaded();
+
+    await userEvent.click(runNow());
+
+    expect(await within(panel()).findByRole('alert')).toHaveTextContent(text);
+    expect(runNow()).toBeEnabled();
+  });
+
+  it('a start that failed puts the failed topic on the screen without waiting for the next poll', async () => {
+    setup({queue: [PELE]});
+    api.on('POST /autopilot/run', () => {
+      server = {...server, queue: [], runs: [{...PELE, status: 'failed', runOn: '2026-11-28', error: 'This needs 1 credits; you have 0.'}]};
+      return apiError(409, 'not_started', 'This needs 1 credits; you have 0.');
+    });
+    open();
+    await loaded();
+
+    await userEvent.click(runNow());
+    await within(panel()).findByRole('alert');
+
+    // The topic is no longer queued on the server: the page must not go on showing it as next.
+    await waitFor(() => expect(within(queueSection()).getByRole('heading', {name: 'Topic queue (0)'})).toBeInTheDocument());
+    expect(within(runsSection()).getByRole('listitem')).toHaveTextContent('Failed');
+  });
+});
+
+// ---------------------------------------------------------------- publish, skip, stop, remove
+
+describe('autopilot: Publish and Skip on a waiting Reel', () => {
+  const card = () => within(waitingSection()).getByRole('listitem');
+
+  it('Publish approves that topic; the Reel moves to the runs as Publishing', async () => {
+    setup({runs: [waitingRun()]});
+    api.on('POST /autopilot/topics/:id/approve', (_req, {id}) => {
+      server = {...server, runs: server.runs.map((r) => (r.id === id ? {...r, status: 'publishing', video: null} : r))};
+      return {status: 202, body: server};
+    });
+    open();
+    await loaded();
+
+    await userEvent.click(within(card()).getByRole('button', {name: 'Publish'}));
+
+    const row = await within(await screen.findByRole('region', {name: 'Runs'})).findByRole('listitem');
+    expect(row).toHaveTextContent('Pelé: three World Cups');
+    expect(row).toHaveTextContent('Publishing');
+    expect(api.calls('POST /autopilot/topics/:id/approve').map((r) => [r.path, r.body])).toEqual([['/autopilot/topics/t7/approve', undefined]]);
+    expect(screen.queryByRole('region', {name: 'Waiting for you'})).not.toBeInTheDocument();
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['not connected', apiError(409, 'not_connected', 'Connect your YouTube channel first.')],
+    ['publishing paused', apiError(503, 'provider_unavailable', 'Publishing to YouTube is paused for now. Try again later.')],
+    ['text YouTube refuses', apiError(409, 'post_text_invalid', "The title or description can't be published as it is.")],
+  ])('Publish refused (%s): the reason shows on the card and the Reel still waits', async (_name, refusal) => {
+    setup({runs: [waitingRun()]});
+    api.on('POST /autopilot/topics/:id/approve', () => refusal);
+    open();
+    await loaded();
+
+    await userEvent.click(within(card()).getByRole('button', {name: 'Publish'}));
+
+    expect(await within(card()).findByRole('alert')).toHaveTextContent((refusal.body as {error: {message: string}}).error.message);
+    expect(within(card()).getByRole('button', {name: 'Publish'})).toBeEnabled();
+    expect(within(card()).getByRole('button', {name: 'Skip'})).toBeEnabled();
+  });
+
+  it('Publish after an edit (409 render_outdated): says a new video is being made and stops offering the old one', async () => {
+    setup({runs: [waitingRun()]});
+    api.on('POST /autopilot/topics/:id/approve', (_req, {id}) => {
+      // L6 puts the topic back to running, so the autopilot renders it again.
+      server = {...server, runs: server.runs.map((r) => (r.id === id ? {...r, status: 'running', video: null} : r))};
+      return apiError(409, 'render_outdated', 'You edited the Reel after this video was made. A new one is being made and will wait here.');
+    });
+    open();
+    await loaded();
+
+    await userEvent.click(within(card()).getByRole('button', {name: 'Publish'}));
+
+    expect(await screen.findByText('You edited the Reel after this video was made. A new one is being made and will wait here.')).toBeInTheDocument();
+    // The old video and its Publish button must go once the server has said it is being remade.
+    await waitFor(() => expect(screen.queryByLabelText('Video about Pelé')).not.toBeInTheDocument());
+    expect(screen.queryByRole('button', {name: 'Publish'})).not.toBeInTheDocument();
+    expect(within(runsSection()).getByRole('listitem')).toHaveTextContent('Being made');
+    // And the creator is still told why.
+    expect(screen.getByText('You edited the Reel after this video was made. A new one is being made and will wait here.')).toBeInTheDocument();
+  });
+
+  it('Skip skips that topic and publishes nothing', async () => {
+    setup({runs: [waitingRun()]});
+    api.on('POST /autopilot/topics/:id/skip', (_req, {id}) => {
+      server = {...server, runs: server.runs.map((r) => (r.id === id ? {...r, status: 'skipped', video: null} : r))};
+      return {body: server};
+    });
+    open();
+    await loaded();
+
+    await userEvent.click(within(card()).getByRole('button', {name: 'Skip'}));
+
+    const row = await within(await screen.findByRole('region', {name: 'Runs'})).findByRole('listitem');
+    expect(row).toHaveTextContent('Skipped');
+    expect(api.calls('POST /autopilot/topics/:id/skip').map((r) => r.path)).toEqual(['/autopilot/topics/t7/skip']);
+    expect(api.calls('POST /autopilot/topics/:id/approve')).toHaveLength(0);
+    expect(screen.queryByRole('region', {name: 'Waiting for you'})).not.toBeInTheDocument();
+  });
+
+  it('a Skip that fails says so and the Reel still waits', async () => {
+    setup({runs: [waitingRun()]});
+    api.on('POST /autopilot/topics/:id/skip', () => apiError(409, 'not_waiting', "This Reel isn't waiting to be published."));
+    open();
+    await loaded();
+
+    await userEvent.click(within(card()).getByRole('button', {name: 'Skip'}));
+
+    expect(await within(card()).findByRole('alert')).toHaveTextContent("This Reel isn't waiting to be published.");
+    expect(within(card()).getByRole('button', {name: 'Publish'})).toBeInTheDocument();
+  });
+
+  it('with two waiting, Publish acts on the one pressed', async () => {
+    setup({runs: [waitingRun(), waitingRun({id: 't8', subject: 'Ayrton Senna', title: 'Senna in the rain', projectId: 'p8'})]});
+    api.on('POST /autopilot/topics/:id/approve', () => ({status: 202, body: server}));
+    open();
+    await loaded();
+
+    const second = within(waitingSection()).getAllByRole('listitem')[1];
+    await userEvent.click(within(second).getByRole('button', {name: 'Publish'}));
+
+    await waitFor(() => expect(api.calls('POST /autopilot/topics/:id/approve').map((r) => r.path)).toEqual(['/autopilot/topics/t8/approve']));
+  });
+});
+
+describe('autopilot: Stop and remove in the runs list', () => {
+  function withDeleting() {
+    api.on('DELETE /autopilot/topics/:id', (_req, {id}) => {
+      server = {...server, runs: server.runs.filter((r) => r.id !== id)};
+      return {status: 204};
+    });
+  }
+  const deletes = () => api.calls('DELETE /autopilot/topics/:id').map((r) => r.path);
+
+  it('Stop asks first, then deletes the run', async () => {
+    setup({runs: [aRun(5, 'running', {subject: 'Zico'}), aRun(1, 'failed', {error: 'Old'})]});
+    withDeleting();
+    open();
+    await loaded();
+
+    await userEvent.click(within(runsSection()).getByRole('button', {name: 'Stop'}));
+
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(confirm.mock.calls[0][0]).toMatch(/Stop this run\? The Reel stays in your library/);
+    await waitFor(() => expect(within(runsSection()).queryByText('Zico')).not.toBeInTheDocument());
+    expect(deletes()).toEqual(['/autopilot/topics/t5']);
+  });
+
+  it('declining the question stops nothing', async () => {
+    setup({runs: [aRun(5, 'running', {subject: 'Zico'})]});
+    withDeleting();
+    confirm.mockReturnValue(false);
+    open();
+    await loaded();
+
+    await userEvent.click(within(runsSection()).getByRole('button', {name: 'Stop'}));
+
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(deletes()).toEqual([]);
+    expect(within(runsSection()).getByText('Zico')).toBeInTheDocument();
+  });
+
+  it('removing a failed or skipped run from the list needs no question', async () => {
+    setup({runs: [aRun(2, 'skipped', {subject: 'Shane Warne'}), aRun(1, 'failed', {subject: 'Niki Lauda', error: 'No credits'})]});
+    withDeleting();
+    open();
+    await loaded();
+
+    await userEvent.click(within(runsSection()).getByRole('button', {name: 'Remove Niki Lauda from the list'}));
+    await waitFor(() => expect(within(runsSection()).queryByText('Niki Lauda')).not.toBeInTheDocument());
+    await userEvent.click(within(runsSection()).getByRole('button', {name: 'Remove Shane Warne from the list'}));
+
+    await waitFor(() => expect(screen.queryByRole('region', {name: 'Runs'})).not.toBeInTheDocument());
+    expect(deletes()).toEqual(['/autopilot/topics/t1', '/autopilot/topics/t2']);
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it('a Stop or removal that fails says so', async () => {
+    setup({runs: [aRun(5, 'running', {subject: 'Zico'})]});
+    api.on('DELETE /autopilot/topics/:id', () => apiError(500, 'internal_error', 'Something went wrong on our side. Please try again.'));
+    open();
+    await loaded();
+
+    await userEvent.click(within(runsSection()).getByRole('button', {name: 'Stop'}));
+
+    expect(await within(runsSection()).findByRole('alert')).toHaveTextContent('Something went wrong on our side. Please try again.');
+    expect(within(runsSection()).getByText('Zico')).toBeInTheDocument();
+  });
+});
+
+// ---------------------------------------------------------------- polling
+
+describe('autopilot: reading the state again', () => {
+  async function openWithFakeClock() {
+    vi.useFakeTimers({shouldAdvanceTime: true});
+    open();
+    await loaded();
+    expect(reads()).toBe(1);
+  }
+  const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+  it.each(['running', 'publishing'] as const)('every 5 seconds while a run is %s', async (status) => {
+    setup({runs: [aRun(5, status)]});
+    await openWithFakeClock();
+
+    await pass(4000);
+    expect(reads()).toBe(1);
+    await pass(1500);
+    expect(reads()).toBe(2);
+    await pass(5000);
+    expect(reads()).toBe(3);
+  });
+
+  it.each([
+    ['nothing has run', [] as AutopilotTopic[]],
+    ['a Reel waits for approval', [waitingRun()]],
+    ['every run has ended', [aRun(3, 'published', {url: 'https://youtube.com/shorts/abc'}), aRun(2, 'skipped'), aRun(1, 'failed', {error: 'x'})]],
+  ])('only once a minute when %s', async (_name, runs) => {
+    setup({runs, queue: [PELE]});
+    await openWithFakeClock();
+
+    await pass(31_000);
+    expect(reads()).toBe(1);
+    await pass(30_000);
+    expect(reads()).toBe(2);
+  });
+
+  it('slows down when the run ends, and shows where it ended', async () => {
+    setup({runs: [aRun(5, 'running', {subject: 'Zico'})]});
+    await openWithFakeClock();
+
+    server = {...server, runs: [aRun(5, 'awaiting_approval', {subject: 'Zico', title: 'Zico, the white Pelé', video: {url: '/media/r5.mp4', downloadUrl: '', durationSeconds: 30, sizeBytes: 1}})]};
+    await pass(5500);
+    expect(reads()).toBe(2);
+    expect(within(waitingSection()).getByLabelText('Video about Zico')).toBeInTheDocument();
+
+    await pass(20_000);
+    expect(reads()).toBe(2);
+  });
+
+  it('speeds up when the daily run starts while the page is open', async () => {
+    setup({settings: {enabled: true}, queue: [PELE]});
+    await openWithFakeClock();
+
+    server = {...server, queue: [], runs: [{...PELE, status: 'running', projectId: 'p1', runOn: '2026-11-28'}]};
+    await pass(61_000);
+    expect(reads()).toBe(2);
+    expect(within(runsSection()).getByRole('listitem')).toHaveTextContent('Being made');
+    await pass(5500);
+    expect(reads()).toBe(3);
+  });
+
+  it('stops when the page is left', async () => {
+    setup({runs: [aRun(5, 'running')]});
+    vi.useFakeTimers({shouldAdvanceTime: true});
+    const view = open();
+    await loaded();
+    view.unmount();
+
+    await pass(20_000);
+    expect(reads()).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------- localHour
+
+describe('localHour', () => {
+  // The time zone of the test process (Node reads TZ again whenever it changes).
+  const env = (globalThis as unknown as {process: {env: Record<string, string | undefined>}}).process.env;
+  const zone = env.TZ;
+  afterEach(() => {
+    if (zone === undefined) delete env.TZ;
+    else env.TZ = zone;
+  });
+
+  // Digits only, so the test doesn't depend on the machine's 12- or 24-hour habit.
+  const clock = (text: string) => text.match(/\d{1,2}[:.]\d{2}/)?.[0];
+  const hourOf = (text: string) => Number(clock(text)?.split(/[:.]/)[0]) % 12;
+  const minutesOf = (text: string) => clock(text)?.split(/[:.]/)[1];
+
+  it.each([
+    ['UTC', 17, 5, '00'],
+    ['UTC', 0, 0, '00'],
+    ['Asia/Kolkata', 17, 10, '30'], // UTC+5:30, all year
+    ['Asia/Kolkata', 20, 1, '30'], // past midnight there
+    ['Asia/Tokyo', 17, 2, '00'], // UTC+9: the next morning
+    ['Asia/Tokyo', 0, 9, '00'],
+    ['America/Phoenix', 17, 10, '00'], // UTC-7, no summer time
+    ['America/Phoenix', 3, 8, '00'], // the evening before
+  ])('in %s, %i:00 UTC is shown as the local hour', (tz, utcHour, hour, minutes) => {
+    env.TZ = tz;
+    const shown = localHour(utcHour);
+    expect(hourOf(shown), shown).toBe(hour % 12);
+    expect(minutesOf(shown), shown).toBe(minutes);
+  });
+
+  it('gives a time for every hour of the day, each one different', () => {
+    env.TZ = 'UTC';
+    const all = Array.from({length: 24}, (_, h) => localHour(h));
+    expect(all.every((t) => /\d{1,2}[:.]\d{2}/.test(t))).toBe(true);
+    expect(new Set(all).size).toBe(24);
+  });
+});
+
+// ---------------------------------------------------------------- the nav item
+
+describe('autopilot: in the app shell', () => {
+  it('the main navigation has Autopilot, between Projects and Settings, linking to the screen', async () => {
+    api = installFakeApi();
+    withBasics(api, {me: user({isAdmin: false})});
+    openAt('/app', [{path: '/app', element: <AppShell />}]);
+
+    const nav = await screen.findByRole('navigation', {name: 'Main'});
+    const link = within(nav).getByRole('link', {name: 'Autopilot'});
+    expect(link).toHaveAttribute('href', '/app/autopilot');
+    expect(within(nav).getAllByRole('link').map((a) => a.textContent?.trim())).toEqual(['Home', 'Projects', 'Autopilot', 'Settings']);
+    expect(link).not.toHaveAttribute('aria-current');
+  });
+
+  it('opening it from the navigation shows the page inside the shell, with the item marked current', async () => {
+    setup({queue: [PELE]});
+    openAt('/app', [
+      {
+        path: '/app/*',
+        element: <AppShell />,
+      },
+    ]);
+    const nav = await screen.findByRole('navigation', {name: 'Main'});
+    fireEvent.click(within(nav).getByRole('link', {name: 'Autopilot'}));
+
+    await waitFor(() => expect(within(nav).getByRole('link', {name: 'Autopilot'})).toHaveAttribute('aria-current', 'page'));
+    expect(within(nav).getByRole('link', {name: 'Home'})).not.toHaveAttribute('aria-current');
+  });
+});

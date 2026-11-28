@@ -1,4 +1,4 @@
-import {Clapperboard, Home, LogOut, Settings, ShieldCheck, Youtube, type LucideIcon} from 'lucide-react';
+import {CalendarClock, Clapperboard, Home, LogOut, Settings, ShieldCheck, Youtube, type LucideIcon} from 'lucide-react';
 import {useEffect, useRef, useState, type ReactNode} from 'react';
 import {Link, NavLink, Outlet} from 'react-router-dom';
 import {ApiError} from '@/api/client';
@@ -217,6 +217,7 @@ export function AppShell() {
         <nav className="mt-8 flex flex-1 flex-col gap-2" aria-label="Main">
           <NavItem to="/app" end label="Home" icon={Home} />
           <NavItem to="/app/projects" label="Projects" icon={Clapperboard} />
+          <NavItem to="/app/autopilot" label="Autopilot" icon={CalendarClock} />
           <NavItem to="/app/settings" label="Settings" icon={Settings} />
           {user.isAdmin ? <NavItem to="/admin" label="Admin" icon={ShieldCheck} /> : null}
         </nav>

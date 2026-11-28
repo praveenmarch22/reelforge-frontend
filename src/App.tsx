@@ -2,6 +2,7 @@ import {lazy, Suspense} from 'react';
 import {Navigate, Route, Routes} from 'react-router-dom';
 import {AppShell} from '@/components/layout/AppShell';
 import {AdminPage} from '@/features/admin/AdminPage';
+import {AutopilotPage} from '@/features/autopilot/AutopilotPage';
 import {SettingsPage} from '@/features/settings/SettingsPage';
 import {FullPageSpinner} from '@/components/ui/FullPageSpinner';
 import {ForgotPasswordPage} from '@/features/auth/ForgotPasswordPage';
@@ -72,6 +73,7 @@ export function App() {
             <Route path="/app/p/:id/edit" element={<ReelEditorPage />} />
             <Route path="/app/p/:id/render" element={<RenderPage />} />
             <Route path="/app/p/:id/publish" element={<PublishPage />} />
+            <Route path="/app/autopilot" element={<AutopilotPage />} />
             <Route path="/app/settings" element={<SettingsPage />} />
             <Route path="/admin" element={<AdminPage />} />
           </Route>
