@@ -18,13 +18,17 @@ export type TopicStatus =
 export type AutopilotSettings = {
   enabled: boolean;
   mode: 'approve' | 'auto';
-  runHourUtc: number;
-  /** Weekday ("0" = Monday) → category. */
-  rotation: Record<string, Category>;
+  /** One Reel at each of these UTC hours: 1 to 4 of them, sorted. */
+  runHoursUtc: number[];
+  /** Each sport's share of the Reels; the three add up to 100. */
+  mix: Record<Category, number>;
+  /** Ask for new topics by itself when the queue runs low. */
+  autoRefill: boolean;
   tone: Tone;
   targetSeconds: 15 | 30 | 60 | 90;
   visibility: Visibility;
-  lastRunOn: string | null;
+  /** The start of the last scheduled time that was handled. */
+  lastSlotAt: string | null;
 };
 
 export type AutopilotTopic = {
@@ -72,7 +76,7 @@ function useChange<V>(fn: (v: V) => Promise<AutopilotState | void>) {
 }
 
 export const useUpdateAutopilot = () =>
-  useChange((body: Partial<Omit<AutopilotSettings, 'lastRunOn'>>) =>
+  useChange((body: Partial<Omit<AutopilotSettings, 'lastSlotAt'>>) =>
     api<AutopilotState>('/autopilot', {method: 'PATCH', body}),
   );
 
@@ -91,7 +95,7 @@ export const useSkipTopic = () =>
 
 export const useRunNow = () => useChange(() => api<AutopilotState>('/autopilot/run', {method: 'POST'}));
 
-/** L3: two weeks of topics from the language model, added to the queue (free). */
+/** L3: a week of topics in the sport mix from the language model, added to the queue (free). */
 export function useSuggestTopics() {
   const qc = useQueryClient();
   return useMutation({

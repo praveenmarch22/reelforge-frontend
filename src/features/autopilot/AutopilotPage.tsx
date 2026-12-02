@@ -1,4 +1,4 @@
-import {CalendarClock, ExternalLink, Play, Sparkles, Trash2} from 'lucide-react';
+import {CalendarClock, ExternalLink, Play, Plus, Sparkles, Trash2, X} from 'lucide-react';
 import {useState, type FormEvent} from 'react';
 import {Link} from 'react-router-dom';
 import {
@@ -27,7 +27,7 @@ import {cn} from '@/lib/cn';
 
 const CATEGORY_LABEL: Record<Category, string> = {football: 'Football', f1: 'Formula 1', cricket: 'Cricket'};
 const CATEGORIES = Object.keys(CATEGORY_LABEL) as Category[];
-const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const TIMES_MAX = 4;
 const STATUS_LABEL: Record<AutopilotTopic['status'], string> = {
   queued: 'Queued',
   running: 'Being made',
@@ -44,6 +44,19 @@ export function localHour(utcHour: number): string {
   const d = new Date();
   d.setUTCHours(utcHour, 0, 0, 0);
   return d.toLocaleTimeString(undefined, {hour: 'numeric', minute: '2-digit'});
+}
+
+/** "8:30 AM", "8:30 AM and 4:30 PM", "8:30 AM, 4:30 PM and 10:30 PM". */
+export function localHours(utcHours: number[]): string {
+  const times = utcHours.map(localHour);
+  return times.length > 1 ? `${times.slice(0, -1).join(', ')} and ${times[times.length - 1]}` : (times[0] ?? '');
+}
+
+/** A free hour for a new daily time: six hours after the last one, or the next free hour after that. */
+export function nextFreeHour(used: number[]): number {
+  let hour = ((used[used.length - 1] ?? 11) + 6) % 24;
+  while (used.includes(hour)) hour = (hour + 1) % 24;
+  return hour;
 }
 
 /** The daily autopilot (backend docs/AUTOPILOT.md): settings, the topic queue and the runs. */
@@ -65,7 +78,8 @@ export function AutopilotPage() {
     <>
       <PageHeader title="Autopilot" />
       <p className="-mt-5 mb-6 max-w-2xl text-sm text-muted">
-        One Reel a day about a sports legend, made from your topic queue and published to your YouTube channel.
+        Reels about sports legends, made from your topic queue and published to your YouTube channel at your daily
+        times.
       </p>
       <div className="grid gap-6 lg:grid-cols-[1fr_360px]">
         <div className="min-w-0 space-y-6">
@@ -103,6 +117,10 @@ export function AutopilotPage() {
 function SettingsPanel({settings, connected, queueEmpty}: {settings: AutopilotSettings; connected: boolean; queueEmpty: boolean}) {
   const update = useUpdateAutopilot();
   const run = useRunNow();
+  const hours = settings.runHoursUtc;
+  const perDay = hours.length;
+  // Each change sends the whole list, so a second one waits for the first to be saved (QAS-008).
+  const savingTimes = update.isPending && update.variables?.runHoursUtc !== undefined;
   return (
     <aside className="glass h-fit space-y-5 p-5" aria-label="Autopilot settings">
       <div className="flex items-center justify-between gap-3">
@@ -110,7 +128,7 @@ function SettingsPanel({settings, connected, queueEmpty}: {settings: AutopilotSe
           <h2 className="text-lg font-semibold">{settings.enabled ? 'Autopilot is on' : 'Autopilot is off'}</h2>
           <p className="text-xs text-muted">
             {settings.enabled
-              ? `Next Reel daily at ${localHour(settings.runHourUtc)} your time`
+              ? `${perDay === 1 ? 'One Reel' : `${perDay} Reels`} a day, at ${localHours(hours)} your time`
               : 'Nothing is made until you turn it on'}
           </p>
         </div>
@@ -143,7 +161,7 @@ function SettingsPanel({settings, connected, queueEmpty}: {settings: AutopilotSe
             active={settings.mode === 'auto'}
             onClick={() =>
               settings.mode !== 'auto' &&
-              window.confirm('Publish every Reel without your check? Facts about real people are then not reviewed by anyone.') &&
+              window.confirm('Publish every Reel without your check? Facts about real people are then not reviewed by anyone, and neither are topics the automatic refill adds.') &&
               update.mutate({mode: 'auto'})
             }
           >
@@ -157,43 +175,77 @@ function SettingsPanel({settings, connected, queueEmpty}: {settings: AutopilotSe
         </p>
       </fieldset>
 
-      <label className="block text-sm">
-        <span className="mb-1.5 block text-xs font-medium uppercase tracking-wider text-muted">Daily time</span>
-        <select
-          className={select}
-          value={settings.runHourUtc}
-          onChange={(e) => update.mutate({runHourUtc: Number(e.target.value)})}
-        >
-          {Array.from({length: 24}, (_, h) => (
-            <option key={h} value={h}>
-              {localHour(h)} ({String(h).padStart(2, '0')}:00 UTC)
-            </option>
-          ))}
-        </select>
-      </label>
-
       <fieldset>
-        <legend className="mb-1.5 text-xs font-medium uppercase tracking-wider text-muted">Week (days in UTC)</legend>
-        <div className="space-y-1.5">
-          {DAYS.map((day, i) => (
-            <label key={day} className="flex items-center justify-between gap-3 text-sm">
-              <span className="w-10 text-muted">{day}</span>
+        <legend className="mb-1.5 text-xs font-medium uppercase tracking-wider text-muted">Daily times</legend>
+        <ul className="space-y-1.5">
+          {hours.map((hour, i) => (
+            <li key={i} className="flex items-center gap-2">
               <select
                 className={cn(select, 'flex-1')}
-                aria-label={`${day}: sport`}
-                value={settings.rotation[String(i)]}
-                onChange={(e) => update.mutate({rotation: {[String(i)]: e.target.value as Category}})}
+                aria-label={`Daily time ${i + 1}`}
+                value={hour}
+                disabled={savingTimes}
+                onChange={(e) => update.mutate({runHoursUtc: hours.map((h) => (h === hour ? Number(e.target.value) : h))})}
               >
-                {CATEGORIES.map((c) => (
-                  <option key={c} value={c}>
-                    {CATEGORY_LABEL[c]}
+                {Array.from({length: 24}, (_, h) => (
+                  <option key={h} value={h} disabled={h !== hour && hours.includes(h)}>
+                    {localHour(h)} ({String(h).padStart(2, '0')}:00 UTC)
                   </option>
                 ))}
               </select>
-            </label>
+              {perDay > 1 ? (
+                <button
+                  type="button"
+                  aria-label={`Remove the ${localHour(hour)} time`}
+                  disabled={savingTimes}
+                  onClick={() => update.mutate({runHoursUtc: hours.filter((h) => h !== hour)})}
+                  className="grid h-9 w-9 place-items-center rounded-lg text-muted hover:bg-white/10 hover:text-white"
+                >
+                  <X className="h-4 w-4" aria-hidden />
+                </button>
+              ) : null}
+            </li>
           ))}
-        </div>
+        </ul>
+        {perDay < TIMES_MAX ? (
+          <button
+            type="button"
+            className="mt-2 inline-flex items-center gap-1 text-sm text-violet-soft hover:underline disabled:opacity-50"
+            disabled={savingTimes}
+            onClick={() => update.mutate({runHoursUtc: [...hours, nextFreeHour(hours)]})}
+          >
+            <Plus className="h-3.5 w-3.5" aria-hidden /> Add a time
+          </button>
+        ) : null}
+        <p className="mt-1.5 text-xs text-muted">
+          One Reel at each time. {perDay === 1 ? 'One a day' : `${perDay} a day`} uses about {perDay * 150} to {perDay * 210}{' '}
+          credits a month.
+        </p>
       </fieldset>
+
+      <MixEditor
+        key={CATEGORIES.map((c) => settings.mix[c]).join('-')}
+        mix={settings.mix}
+        saving={update.isPending && update.variables?.mix !== undefined}
+        onSave={(mix) => update.mutate({mix})}
+      />
+
+      <label className="flex items-start gap-2 text-sm">
+        <input
+          type="checkbox"
+          className="mt-0.5 h-4 w-4 accent-violet-500"
+          checked={settings.autoRefill}
+          onChange={(e) => update.mutate({autoRefill: e.target.checked})}
+        />
+        <span>
+          Refill the queue automatically
+          <span className="block text-xs text-muted">
+            {settings.mode === 'auto'
+              ? 'When topics run low, the AI adds a week more. In fully automatic mode nobody checks them first.'
+              : 'When topics run low, the AI adds a week more, so no time is skipped.'}
+          </span>
+        </span>
+      </label>
 
       <fieldset>
         <legend className="mb-1.5 text-xs font-medium uppercase tracking-wider text-muted">Length and visibility</legend>
@@ -228,6 +280,50 @@ function SettingsPanel({settings, connected, queueEmpty}: {settings: AutopilotSe
   );
 }
 
+/** The three shares, edited together: they are saved only when they add up to 100. */
+function MixEditor({mix, saving, onSave}: {mix: Record<Category, number>; saving: boolean; onSave: (mix: Record<Category, number>) => void}) {
+  const [draft, setDraft] = useState(mix);
+  const total = CATEGORIES.reduce((sum, c) => sum + draft[c], 0);
+  const changed = CATEGORIES.some((c) => draft[c] !== mix[c]);
+  return (
+    <fieldset>
+      <legend className="mb-1.5 text-xs font-medium uppercase tracking-wider text-muted">Sport mix (%)</legend>
+      <div className="space-y-1.5">
+        {CATEGORIES.map((c) => (
+          <label key={c} className="flex items-center justify-between gap-3 text-sm">
+            <span>{CATEGORY_LABEL[c]}</span>
+            <input
+              type="number"
+              inputMode="numeric"
+              min={0}
+              max={100}
+              className={cn(select, 'w-20 text-right tabular-nums')}
+              value={draft[c]}
+              onChange={(e) => {
+                const value = Math.round(Number(e.target.value));
+                setDraft({...draft, [c]: Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : 0});
+              }}
+            />
+          </label>
+        ))}
+      </div>
+      <div className="mt-2 flex items-center justify-between gap-3">
+        <p role="status" className={cn('text-xs', total === 100 ? 'text-muted' : 'text-red-300')}>
+          {total === 100 ? 'Adds up to 100.' : `Adds up to ${total}; it must be 100.`}
+        </p>
+        {changed ? (
+          <Button size="sm" loading={saving} disabled={total !== 100} onClick={() => onSave(draft)}>
+            Save the mix
+          </Button>
+        ) : null}
+      </div>
+      <p className="mt-1.5 text-xs text-muted">
+        Roughly the share of your Reels each sport gets, kept over your last 20. A sport at 0 is never made by the schedule.
+      </p>
+    </fieldset>
+  );
+}
+
 // ---------------------------------------------------------------- the queue
 
 function Queue({queue}: {queue: AutopilotTopic[]}) {
@@ -251,7 +347,7 @@ function Queue({queue}: {queue: AutopilotTopic[]}) {
           Topic queue <span className="text-sm font-normal text-muted">({queue.length})</span>
         </h2>
         <Button variant="secondary" size="sm" loading={suggest.isPending} onClick={() => suggest.mutate(leaveSignal())}>
-          <Sparkles className="h-3.5 w-3.5" aria-hidden /> Suggest two weeks
+          <Sparkles className="h-3.5 w-3.5" aria-hidden /> Suggest topics
         </Button>
       </div>
       {suggest.isError ? (
@@ -296,7 +392,7 @@ function Queue({queue}: {queue: AutopilotTopic[]}) {
         </ol>
       ) : (
         <p className="mt-3 text-sm text-muted">
-          The queue is empty. Let the AI suggest two weeks of legends, or add your own below.
+          The queue is empty. Let the AI suggest a week of legends, or add your own below.
         </p>
       )}
 

@@ -5,7 +5,7 @@ import type {AutopilotSettings, AutopilotState, AutopilotTopic} from '@/api/auto
 import {AppShell} from '@/components/layout/AppShell';
 import {apiError, installFakeApi, job, user, withBasics, type FakeApi} from '@/test/fakeApi';
 import {CHANNEL, EXPIRED, openAt, polyfillDialog} from '@/test/f7';
-import {AutopilotPage, localHour} from './AutopilotPage';
+import {AutopilotPage, localHour, localHours, nextFreeHour} from './AutopilotPage';
 
 // The daily autopilot's screen (backend docs/AUTOPILOT.md: "Screen: /app/autopilot", API L1-L8).
 // The backend is the fake `fetch` from src/test/fakeApi.ts.
@@ -17,12 +17,13 @@ let confirm: ReturnType<typeof vi.fn>;
 const SETTINGS: AutopilotSettings = {
   enabled: false,
   mode: 'approve',
-  runHourUtc: 17,
-  rotation: {'0': 'football', '1': 'f1', '2': 'football', '3': 'cricket', '4': 'football', '5': 'f1', '6': 'football'},
+  runHoursUtc: [17],
+  mix: {football: 75, f1: 10, cricket: 15},
+  autoRefill: true,
   tone: 'storytelling',
   targetSeconds: 30,
   visibility: 'public',
-  lastRunOn: null,
+  lastSlotAt: null,
 };
 
 function topic(n: number, over: Partial<AutopilotTopic> = {}): AutopilotTopic {
@@ -65,8 +66,9 @@ function setup(over: {settings?: Partial<AutopilotSettings>; queue?: AutopilotTo
   withBasics(api, {me: user({connections: {youtube, instagram: null}})});
   api.on('GET /autopilot', () => ({body: server}));
   api.on('PATCH /autopilot', (req) => {
-    const {rotation, ...rest} = req.body;
-    server = {...server, settings: {...server.settings, ...rest, rotation: {...server.settings.rotation, ...rotation}}};
+    const {runHoursUtc, ...rest} = req.body;
+    const hours = runHoursUtc ? [...runHoursUtc].sort((a: number, b: number) => a - b) : server.settings.runHoursUtc;
+    server = {...server, settings: {...server.settings, ...rest, runHoursUtc: hours}};
     return {body: server};
   });
 }
@@ -101,14 +103,14 @@ describe('autopilot: what the page shows', () => {
     open();
     await loaded();
 
-    expect(screen.getByText(/One Reel a day about a sports legend/)).toBeInTheDocument();
+    expect(screen.getByText(/Reels about sports legends, made from your topic queue/)).toBeInTheDocument();
     expect(within(panel()).getByRole('heading', {name: 'Autopilot is off'})).toBeInTheDocument();
     expect(within(panel()).getByText('Nothing is made until you turn it on')).toBeInTheDocument();
     expect(within(panel()).getByRole('button', {name: 'Turn on'})).toBeEnabled();
     expect(within(panel()).queryByText(/Connect your YouTube channel first/)).not.toBeInTheDocument();
 
     expect(within(queueSection()).getByRole('heading', {name: 'Topic queue (0)'})).toBeInTheDocument();
-    expect(within(queueSection()).getByText(/The queue is empty\. Let the AI suggest two weeks of legends, or add your own below\./)).toBeInTheDocument();
+    expect(within(queueSection()).getByText(/The queue is empty\. Let the AI suggest a week of legends, or add your own below\./)).toBeInTheDocument();
     expect(within(queueSection()).queryByRole('list')).not.toBeInTheDocument();
 
     expect(screen.queryByRole('region', {name: 'Runs'})).not.toBeInTheDocument();
@@ -117,12 +119,12 @@ describe('autopilot: what the page shows', () => {
   });
 
   it('on: says so, with the daily time in the viewer’s own time zone', async () => {
-    setup({settings: {enabled: true, runHourUtc: 9}});
+    setup({settings: {enabled: true, runHoursUtc: [9]}});
     open();
     await loaded();
 
     expect(within(panel()).getByRole('heading', {name: 'Autopilot is on'})).toBeInTheDocument();
-    expect(within(panel()).getByText(`Next Reel daily at ${localHour(9)} your time`)).toBeInTheDocument();
+    expect(within(panel()).getByText(`One Reel a day, at ${localHour(9)} your time`)).toBeInTheDocument();
     expect(within(panel()).getByRole('button', {name: 'Turn off'})).toBeInTheDocument();
     expect(within(panel()).queryByText('Nothing is made until you turn it on')).not.toBeInTheDocument();
   });
@@ -140,43 +142,57 @@ describe('autopilot: what the page shows', () => {
   });
 
   it('shows the saved settings on the controls', async () => {
-    setup({settings: {mode: 'auto', runHourUtc: 6, targetSeconds: 60, visibility: 'unlisted', rotation: {...SETTINGS.rotation, '3': 'f1'}}});
+    setup({settings: {mode: 'auto', runHoursUtc: [3, 11, 17], targetSeconds: 60, visibility: 'unlisted', mix: {football: 50, f1: 30, cricket: 20}, autoRefill: false}});
     open();
     await loaded();
 
     expect(chip('Fully automatic')).toHaveAttribute('aria-pressed', 'true');
     expect(chip('I approve each one')).toHaveAttribute('aria-pressed', 'false');
     expect(within(panel()).getByText('Each Reel is published as soon as it is made.')).toBeInTheDocument();
-    expect(within(panel()).getByLabelText('Daily time')).toHaveValue('6');
-    expect(within(panel()).getByLabelText('Thu: sport')).toHaveValue('f1');
-    expect(within(panel()).getByLabelText('Mon: sport')).toHaveValue('football');
+    expect([1, 2, 3].map((n) => (within(panel()).getByLabelText(`Daily time ${n}`) as HTMLSelectElement).value)).toEqual(['3', '11', '17']);
+    expect(within(panel()).queryByLabelText('Daily time 4')).not.toBeInTheDocument();
+    expect(within(panel()).getByLabelText('Football')).toHaveValue(50);
+    expect(within(panel()).getByLabelText('Formula 1')).toHaveValue(30);
+    expect(within(panel()).getByLabelText('Cricket')).toHaveValue(20);
+    expect(within(panel()).getByRole('checkbox', {name: /Refill the queue automatically/})).not.toBeChecked();
     expect(chip('60 s')).toHaveAttribute('aria-pressed', 'true');
     expect(chip('30 s')).toHaveAttribute('aria-pressed', 'false');
     expect(chip('unlisted')).toHaveAttribute('aria-pressed', 'true');
     expect(chip('public')).toHaveAttribute('aria-pressed', 'false');
   });
 
-  it('approve mode explains why, and the week says its days are UTC days', async () => {
+  it('approve mode explains why; the defaults are one daily time and the 75/15/10 mix', async () => {
     setup();
     open();
     await loaded();
 
     expect(chip('I approve each one')).toHaveAttribute('aria-pressed', 'true');
     expect(within(panel()).getByText(/Each Reel waits here until you press Publish\. Best while facts about real people need a check\./)).toBeInTheDocument();
-    expect(within(panel()).getByRole('group', {name: 'Week (days in UTC)'})).toBeInTheDocument();
-    expect(['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => (within(panel()).getByLabelText(`${d}: sport`) as HTMLSelectElement).value)).toEqual([
-      'football',
-      'f1',
-      'football',
-      'cricket',
-      'football',
-      'f1',
-      'football',
-    ]);
-    const hours = within(within(panel()).getByLabelText('Daily time')).getAllByRole('option');
+    expect(within(panel()).getByRole('group', {name: 'Daily times'})).toBeInTheDocument();
+    const mix = within(panel()).getByRole('group', {name: 'Sport mix (%)'});
+    expect(['Football', 'Formula 1', 'Cricket'].map((name) => (within(mix).getByLabelText(name) as HTMLInputElement).value)).toEqual(['75', '10', '15']);
+    expect(within(mix).getByRole('status')).toHaveTextContent('Adds up to 100.');
+    expect(within(mix).queryByRole('button', {name: 'Save the mix'})).not.toBeInTheDocument();
+    expect(within(panel()).getByRole('checkbox', {name: /Refill the queue automatically/})).toBeChecked();
+    expect(within(panel()).getByText(/One a day uses about 150 to 210\s+credits a month\./)).toBeInTheDocument();
+    const hours = within(within(panel()).getByLabelText('Daily time 1')).getAllByRole('option');
     expect(hours).toHaveLength(24);
     expect(hours[17]).toHaveTextContent(`${localHour(17)} (17:00 UTC)`);
     expect(hours[0]).toHaveTextContent('(00:00 UTC)');
+    // The only time can't be removed.
+    expect(within(panel()).queryByRole('button', {name: /^Remove the .* time$/})).not.toBeInTheDocument();
+  });
+
+  it('several times a day: the heading names them all, and a used hour can’t be chosen twice', async () => {
+    setup({settings: {enabled: true, runHoursUtc: [3, 11, 17]}});
+    open();
+    await loaded();
+
+    expect(within(panel()).getByText(`3 Reels a day, at ${localHour(3)}, ${localHour(11)} and ${localHour(17)} your time`)).toBeInTheDocument();
+    expect(within(panel()).getByText(/3 a day uses about 450 to 630\s+credits a month\./)).toBeInTheDocument();
+    const options = within(within(panel()).getByLabelText('Daily time 1')).getAllByRole('option') as HTMLOptionElement[];
+    expect(options.filter((o) => o.disabled).map((o) => o.value)).toEqual(['11', '17']);
+    expect(within(panel()).getAllByRole('button', {name: /^Remove the .* time$/})).toHaveLength(3);
   });
 
   it('lists the queue in order, with each topic’s sport and story', async () => {
@@ -422,45 +438,106 @@ describe('autopilot: each setting sends its own PATCH', () => {
     expect(patches()).toEqual([{mode: 'approve'}]);
   });
 
-  it('the daily time sends the UTC hour as a number', async () => {
+  it('changing a daily time sends the whole list of UTC hours as numbers', async () => {
     setup();
     open();
     await loaded();
 
-    await userEvent.selectOptions(within(panel()).getByLabelText('Daily time'), '6');
+    await userEvent.selectOptions(within(panel()).getByLabelText('Daily time 1'), '6');
 
-    await waitFor(() => expect(within(panel()).getByLabelText('Daily time')).toHaveValue('6'));
-    expect(patches()).toEqual([{runHourUtc: 6}]);
-    await userEvent.selectOptions(within(panel()).getByLabelText('Daily time'), '0');
-    await waitFor(() => expect(patches()).toEqual([{runHourUtc: 6}, {runHourUtc: 0}]));
+    await waitFor(() => expect(within(panel()).getByLabelText('Daily time 1')).toHaveValue('6'));
+    expect(patches()).toEqual([{runHoursUtc: [6]}]);
+    await userEvent.selectOptions(within(panel()).getByLabelText('Daily time 1'), '0');
+    await waitFor(() => expect(patches()).toEqual([{runHoursUtc: [6]}, {runHoursUtc: [0]}]));
   });
 
-  it.each([
-    ['Mon', '0', 'cricket'],
-    ['Thu', '3', 'f1'],
-    ['Sun', '6', 'cricket'],
-  ])('%s’s sport sends only that day of the rotation', async (day, key, sport) => {
-    setup();
+  it('Add a time adds one six hours later, up to four; a time can be removed', async () => {
+    setup({settings: {runHoursUtc: [3, 11]}});
     open();
     await loaded();
 
-    await userEvent.selectOptions(within(panel()).getByLabelText(`${day}: sport`), sport);
+    await userEvent.click(within(panel()).getByRole('button', {name: 'Add a time'}));
+    await waitFor(() => expect(within(panel()).getByLabelText('Daily time 3')).toHaveValue('17'));
+    await userEvent.click(within(panel()).getByRole('button', {name: 'Add a time'}));
+    await waitFor(() => expect(within(panel()).getByLabelText('Daily time 4')).toHaveValue('23'));
+    expect(patches()).toEqual([{runHoursUtc: [3, 11, 17]}, {runHoursUtc: [3, 11, 17, 23]}]);
+    expect(within(panel()).queryByRole('button', {name: 'Add a time'})).not.toBeInTheDocument();
 
-    await waitFor(() => expect(within(panel()).getByLabelText(`${day}: sport`)).toHaveValue(sport));
-    expect(patches()).toEqual([{rotation: {[key]: sport}}]);
+    await userEvent.click(within(panel()).getByRole('button', {name: `Remove the ${localHour(11)} time`}));
+    await waitFor(() => expect(within(panel()).queryByLabelText('Daily time 4')).not.toBeInTheDocument());
+    expect(patches()[2]).toEqual({runHoursUtc: [3, 17, 23]});
+    expect(within(panel()).getByRole('button', {name: 'Add a time'})).toBeInTheDocument();
   });
 
-  it('each day offers the three sports by name', async () => {
+  it('a new time that lands on a used hour takes the next free one, and times are shown sorted', async () => {
+    expect(nextFreeHour([17])).toBe(23);
+    expect(nextFreeHour([11, 17])).toBe(23);
+    expect(nextFreeHour([5, 23])).toBe(6);
+    expect(nextFreeHour([17, 23])).toBe(5);
+    expect(localHours([3])).toBe(localHour(3));
+    expect(localHours([3, 11])).toBe(`${localHour(3)} and ${localHour(11)}`);
+
+    setup({settings: {runHoursUtc: [5, 23]}});
+    open();
+    await loaded();
+    await userEvent.click(within(panel()).getByRole('button', {name: 'Add a time'}));
+    await waitFor(() => expect(patches()).toEqual([{runHoursUtc: [5, 23, 6]}]));
+    // The server answers with the hours sorted.
+    await waitFor(() => expect([1, 2, 3].map((n) => (within(panel()).getByLabelText(`Daily time ${n}`) as HTMLSelectElement).value)).toEqual(['5', '6', '23']));
+  });
+
+  it('the sport mix is saved only when it adds up to 100', async () => {
     setup();
     open();
     await loaded();
+    const mix = within(panel()).getByRole('group', {name: 'Sport mix (%)'});
+    const share = (name: string) => within(mix).getByLabelText(name);
+    const set = async (name: string, value: string) => {
+      await userEvent.clear(share(name));
+      await userEvent.type(share(name), value);
+    };
 
-    const options = within(within(panel()).getByLabelText('Sat: sport')).getAllByRole('option');
-    expect(options.map((o) => [o.textContent, (o as HTMLOptionElement).value])).toEqual([
-      ['Football', 'football'],
-      ['Formula 1', 'f1'],
-      ['Cricket', 'cricket'],
-    ]);
+    await set('Football', '60');
+    expect(within(mix).getByRole('status')).toHaveTextContent('Adds up to 85; it must be 100.');
+    expect(within(mix).getByRole('button', {name: 'Save the mix'})).toBeDisabled();
+    expect(patches()).toEqual([]);
+
+    await set('Formula 1', '25');
+    expect(within(mix).getByRole('status')).toHaveTextContent('Adds up to 100.');
+    await userEvent.click(within(mix).getByRole('button', {name: 'Save the mix'}));
+
+    await waitFor(() => expect(patches()).toEqual([{mix: {football: 60, f1: 25, cricket: 15}}]));
+    await waitFor(() => expect(within(panel()).queryByRole('button', {name: 'Save the mix'})).not.toBeInTheDocument());
+    expect(within(panel()).getByLabelText('Football')).toHaveValue(60);
+  });
+
+  it('a share is kept between 0 and 100, and a sport can be left out with 0', async () => {
+    setup();
+    open();
+    await loaded();
+    const mix = within(panel()).getByRole('group', {name: 'Sport mix (%)'});
+
+    await userEvent.clear(within(mix).getByLabelText('Football'));
+    await userEvent.type(within(mix).getByLabelText('Football'), '250');
+    expect(within(mix).getByLabelText('Football')).toHaveValue(100);
+    await userEvent.clear(within(mix).getByLabelText('Formula 1'));
+    await userEvent.clear(within(mix).getByLabelText('Cricket'));
+    expect(within(mix).getByRole('status')).toHaveTextContent('Adds up to 100.');
+    await userEvent.click(within(mix).getByRole('button', {name: 'Save the mix'}));
+
+    await waitFor(() => expect(patches()).toEqual([{mix: {football: 100, f1: 0, cricket: 0}}]));
+  });
+
+  it('the automatic refill is a switch, and warns in fully automatic mode', async () => {
+    setup({settings: {mode: 'auto'}});
+    open();
+    await loaded();
+
+    expect(within(panel()).getByText(/In fully automatic mode nobody checks them first\./)).toBeInTheDocument();
+    await userEvent.click(within(panel()).getByRole('checkbox', {name: /Refill the queue automatically/}));
+
+    await waitFor(() => expect(within(panel()).getByRole('checkbox', {name: /Refill the queue automatically/})).not.toBeChecked());
+    expect(patches()).toEqual([{autoRefill: false}]);
   });
 
   it.each([15, 60])('the length chip sends targetSeconds: %i', async (seconds) => {
@@ -487,21 +564,21 @@ describe('autopilot: each setting sends its own PATCH', () => {
 
   it('a setting the server refuses shows the reason and keeps the saved value', async () => {
     setup();
-    api.on('PATCH /autopilot', () => apiError(400, 'validation_error', 'Some details need another look.', {fields: {runHourUtc: 'Choose an hour from 0 to 23'}}));
+    api.on('PATCH /autopilot', () => apiError(400, 'validation_error', 'Some details need another look.', {fields: {runHoursUtc: 'Choose an hour from 0 to 23'}}));
     open();
     await loaded();
 
-    await userEvent.selectOptions(within(panel()).getByLabelText('Daily time'), '6');
+    await userEvent.selectOptions(within(panel()).getByLabelText('Daily time 1'), '6');
 
     expect(await within(panel()).findByRole('alert')).toHaveTextContent('Choose an hour from 0 to 23');
-    expect(within(panel()).getByLabelText('Daily time')).toHaveValue('17');
+    expect(within(panel()).getByLabelText('Daily time 1')).toHaveValue('17');
   });
 });
 
 // ---------------------------------------------------------------- suggestions
 
-describe('autopilot: Suggest two weeks', () => {
-  const suggestButton = () => within(queueSection()).getByRole('button', {name: /Suggest two weeks/});
+describe('autopilot: Suggest topics', () => {
+  const suggestButton = () => within(queueSection()).getByRole('button', {name: /Suggest topics/});
 
   it('starts the job, polls it, then says how many topics were added and shows them', async () => {
     setup();
