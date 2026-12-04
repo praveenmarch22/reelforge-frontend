@@ -1,7 +1,7 @@
 import {act, fireEvent, screen, waitFor, within} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
-import type {AutopilotSettings, AutopilotState, AutopilotTopic} from '@/api/autopilot';
+import type {AutopilotSettings, AutopilotState, AutopilotTopic, QuizState} from '@/api/autopilot';
 import {AppShell} from '@/components/layout/AppShell';
 import {apiError, installFakeApi, job, user, withBasics, type FakeApi} from '@/test/fakeApi';
 import {CHANNEL, EXPIRED, openAt, polyfillDialog} from '@/test/f7';
@@ -24,6 +24,9 @@ const SETTINGS: AutopilotSettings = {
   targetSeconds: 30,
   visibility: 'public',
   lastSlotAt: null,
+  playlistTitle: 'Sports Legends',
+  playlist: null,
+  playlistAllowed: true,
 };
 
 function topic(n: number, over: Partial<AutopilotTopic> = {}): AutopilotTopic {
@@ -74,7 +77,7 @@ function setup(over: {settings?: Partial<AutopilotSettings>; queue?: AutopilotTo
 }
 
 const open = () => openAt('/app/autopilot', [{path: '/app/autopilot', element: <AutopilotPage />}]);
-const loaded = () => screen.findByRole('heading', {name: 'Autopilot'});
+const loaded = () => screen.findByRole('complementary', {name: 'Autopilot settings'});
 const panel = () => screen.getByRole('complementary', {name: 'Autopilot settings'});
 const queueSection = () => screen.getByRole('region', {name: /Topic queue/});
 const runsSection = () => screen.getByRole('region', {name: 'Runs'});
@@ -299,13 +302,13 @@ describe('autopilot: what the page shows', () => {
 
     expect(skipped).toHaveTextContent('Skipped');
     expect(within(skipped).getByRole('link', {name: 'Open'})).toHaveAttribute('href', '/app/p/p2/edit');
-    expect(within(skipped).getByRole('button', {name: 'Remove Shane Warne from the list'})).toBeInTheDocument();
+    expect(within(skipped).getByRole('button', {name: /^Remove Shane Warne( (.*))? from the list$/})).toBeInTheDocument();
 
     expect(failed).toHaveTextContent('Failed');
     expect(failed).toHaveTextContent('This needs 2 credits; you have 1.');
     expect(failed).not.toHaveTextContent('The story of legend 1');
     expect(within(failed).getByRole('link', {name: 'Open'})).toHaveAttribute('href', '/app/p/p1/edit');
-    expect(within(failed).getByRole('button', {name: 'Remove Niki Lauda from the list'})).toBeInTheDocument();
+    expect(within(failed).getByRole('button', {name: /^Remove Niki Lauda( (.*))? from the list$/})).toBeInTheDocument();
 
     // Failed before a project existed: the reason, and nothing to open.
     expect(noProject).toHaveTextContent('This needs 1 credits; you have 0.');
@@ -1060,9 +1063,9 @@ describe('autopilot: Stop and remove in the runs list', () => {
     open();
     await loaded();
 
-    await userEvent.click(within(runsSection()).getByRole('button', {name: 'Remove Niki Lauda from the list'}));
+    await userEvent.click(within(runsSection()).getByRole('button', {name: /^Remove Niki Lauda( (.*))? from the list$/}));
     await waitFor(() => expect(within(runsSection()).queryByText('Niki Lauda')).not.toBeInTheDocument());
-    await userEvent.click(within(runsSection()).getByRole('button', {name: 'Remove Shane Warne from the list'}));
+    await userEvent.click(within(runsSection()).getByRole('button', {name: /^Remove Shane Warne( (.*))? from the list$/}));
 
     await waitFor(() => expect(screen.queryByRole('region', {name: 'Runs'})).not.toBeInTheDocument());
     expect(deletes()).toEqual(['/autopilot/topics/t1', '/autopilot/topics/t2']);
@@ -1224,5 +1227,148 @@ describe('autopilot: in the app shell', () => {
 
     await waitFor(() => expect(within(nav).getByRole('link', {name: 'Autopilot'})).toHaveAttribute('aria-current', 'page'));
     expect(within(nav).getByRole('link', {name: 'Home'})).not.toHaveAttribute('aria-current');
+  });
+});
+
+// ---------------------------------------------------------------- the quiz tab (docs/AUTOPILOT_QUIZ.md, L9-L11)
+
+const QUIZ_SETTINGS: AutopilotSettings = {
+  ...SETTINGS,
+  runHoursUtc: [14],
+  mix: {football: 100, f1: 0, cricket: 0},
+  autoRefill: false,
+  targetSeconds: 60,
+  playlistTitle: 'Sports Quiz',
+};
+
+let quizServer: QuizState;
+
+function setupQuiz(over: {settings?: Partial<AutopilotSettings>; runs?: AutopilotTopic[]; connected?: boolean} = {}) {
+  setup({connected: over.connected});
+  quizServer = {settings: {...QUIZ_SETTINGS, ...over.settings}, runs: over.runs ?? []};
+  api.on('GET /autopilot/quiz', () => ({body: quizServer}));
+  api.on('PATCH /autopilot/quiz', (req) => {
+    quizServer = {...quizServer, settings: {...quizServer.settings, ...req.body}};
+    return {body: quizServer};
+  });
+  api.on('POST /autopilot/quiz/run', () => {
+    quizServer = {...quizServer, runs: [aRun(9, 'running', {subject: 'Football quiz', angle: 'The questions are being written.'}), ...quizServer.runs]};
+    return {status: 202, body: quizServer};
+  });
+}
+
+const openQuiz = () => openAt('/app/autopilot?tab=quiz', [{path: '/app/autopilot', element: <AutopilotPage />}]);
+const quizPanel = () => screen.getByRole('complementary', {name: 'Quiz autopilot settings'});
+const quizLoaded = () => screen.findByRole('complementary', {name: 'Quiz autopilot settings'});
+
+describe('autopilot: the Legends and Quiz tabs', () => {
+  it('opens on Legends; the Quiz tab shows the quiz settings without the queue', async () => {
+    setupQuiz();
+    open();
+    await loaded();
+    expect(screen.getByRole('tab', {name: 'Legends'})).toHaveAttribute('aria-selected', 'true');
+    expect(api.calls('GET /autopilot/quiz')).toHaveLength(0);
+
+    await userEvent.click(screen.getByRole('tab', {name: 'Quiz'}));
+    await quizLoaded();
+    expect(screen.getByRole('tab', {name: 'Quiz'})).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByText(/three questions about legends, each with three options, a five-second countdown/)).toBeInTheDocument();
+    expect(screen.queryByRole('region', {name: /Topic queue/})).not.toBeInTheDocument();
+    expect(within(quizPanel()).getByRole('heading', {name: 'Quiz autopilot is off'})).toBeInTheDocument();
+    expect(within(quizPanel()).getByLabelText('Daily time 1')).toHaveValue('14');
+    expect(within(quizPanel()).getByRole('spinbutton', {name: 'Football'})).toHaveValue(100);
+    expect(within(quizPanel()).getByLabelText('Playlist name')).toHaveValue('Sports Quiz');
+    // Only the legends autopilot has the refill and the length.
+    expect(within(quizPanel()).queryByText('Refill the queue automatically')).not.toBeInTheDocument();
+    expect(within(quizPanel()).queryByRole('button', {name: '30 s'})).not.toBeInTheDocument();
+    expect(screen.getByText(/No quizzes yet/)).toBeInTheDocument();
+  });
+
+  it('the quiz settings go to their own endpoint', async () => {
+    setupQuiz();
+    openQuiz();
+    await quizLoaded();
+    await userEvent.click(within(quizPanel()).getByRole('button', {name: 'Turn on'}));
+    await within(quizPanel()).findByRole('heading', {name: 'Quiz autopilot is on'});
+    expect(within(quizPanel()).getByText(`One quiz a day, at ${localHour(14)} your time`)).toBeInTheDocument();
+    await userEvent.click(within(quizPanel()).getByRole('button', {name: 'Fully automatic'}));
+    expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/a second AI checks each answer/i));
+    expect(api.calls('PATCH /autopilot/quiz').map((r) => r.body)).toEqual([{enabled: true}, {mode: 'auto'}]);
+    expect(patches()).toEqual([]);
+  });
+
+  it('Make a quiz now starts one and shows it; it can’t be pressed again while one is being made', async () => {
+    setupQuiz();
+    openQuiz();
+    await quizLoaded();
+    await userEvent.click(within(quizPanel()).getByRole('button', {name: /Make a quiz now/}));
+    const runs = await screen.findByRole('region', {name: 'Runs'});
+    expect(within(runs).getByText('Football quiz')).toBeInTheDocument();
+    expect(within(runs).getByText('Being made')).toBeInTheDocument();
+    expect(within(quizPanel()).getByRole('button', {name: /Make a quiz now/})).toBeDisabled();
+    expect(within(quizPanel()).getByText('A quiz is being made.')).toBeInTheDocument();
+    expect(api.calls('POST /autopilot/quiz/run')).toHaveLength(1);
+  });
+
+  it('a quiz waiting for approval can be published from the Quiz tab', async () => {
+    setupQuiz({runs: [waitingRun({subject: 'Football quiz', title: 'Football legends quiz'})]});
+    api.on('POST /autopilot/topics/:id/approve', () => {
+      quizServer = {...quizServer, runs: quizServer.runs.map((r) => ({...r, status: 'publishing' as const}))};
+      return {status: 202, body: server};
+    });
+    openQuiz();
+    await quizLoaded();
+    const waiting = waitingSection();
+    expect(within(waiting).getByText('Football legends quiz')).toBeInTheDocument();
+    await userEvent.click(within(waiting).getByRole('button', {name: 'Publish'}));
+    // The answer is the legends state, so the quiz list is fetched again.
+    await waitFor(() => expect(screen.queryByRole('region', {name: 'Waiting for you'})).not.toBeInTheDocument());
+    expect(await within(await screen.findByRole('region', {name: 'Runs'})).findByText('Publishing')).toBeInTheDocument();
+  });
+});
+
+describe('autopilot: the playlist', () => {
+  it('renaming the playlist sends playlistTitle; an existing playlist has a link', async () => {
+    setup({settings: {playlist: {id: 'PL1', url: 'https://www.youtube.com/playlist?list=PL1'}}});
+    open();
+    await loaded();
+    expect(within(panel()).getByRole('link', {name: 'Open the playlist'})).toHaveAttribute('href', 'https://www.youtube.com/playlist?list=PL1');
+    const name = within(panel()).getByLabelText('Playlist name');
+    expect(name).toHaveValue('Sports Legends');
+    expect(within(panel()).queryByRole('button', {name: 'Save'})).not.toBeInTheDocument();
+    await userEvent.clear(name);
+    await userEvent.type(name, '  Legends of Sport ');
+    await userEvent.click(within(panel()).getByRole('button', {name: 'Save'}));
+    await waitFor(() => expect(patches()).toEqual([{playlistTitle: 'Legends of Sport'}]));
+  });
+
+  it('an empty name means no playlist', async () => {
+    setup();
+    open();
+    await loaded();
+    const name = within(panel()).getByLabelText('Playlist name');
+    await userEvent.clear(name);
+    await userEvent.click(within(panel()).getByRole('button', {name: 'Save'}));
+    await waitFor(() => expect(patches()).toEqual([{playlistTitle: ''}]));
+    expect(await within(panel()).findByText(/Empty: Shorts are added to no playlist/)).toBeInTheDocument();
+  });
+
+  it('a connection without the playlist permission is asked to reconnect, on both tabs', async () => {
+    setupQuiz({settings: {playlistAllowed: false}});
+    server = {...server, settings: {...server.settings, playlistAllowed: false}};
+    open();
+    await loaded();
+    expect(within(panel()).getByText(/YouTube needs one more permission/)).toBeInTheDocument();
+    expect(within(panel()).getByRole('link', {name: 'Reconnect YouTube'})).toHaveAttribute('href', '/app/settings?tab=youtube');
+    await userEvent.click(screen.getByRole('tab', {name: 'Quiz'}));
+    await quizLoaded();
+    expect(within(quizPanel()).getByText(/YouTube needs one more permission/)).toBeInTheDocument();
+  });
+
+  it('with the permission, or with no channel, no reconnect notice', async () => {
+    setup({connected: false, settings: {playlistAllowed: false}});
+    open();
+    await loaded();
+    expect(within(panel()).queryByText(/YouTube needs one more permission/)).not.toBeInTheDocument();
   });
 });

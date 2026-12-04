@@ -47,6 +47,7 @@ const COST_LABELS: Record<string, string> = {
   hooks: 'Opening-line ideas',
   caption: 'Post text',
   publish: 'Publishing',
+  quiz: 'Quiz questions',
 };
 const KIND_LABELS = {grant: 'Monthly credits', reserve: 'Used', refund: 'Given back', adjust: 'Adjusted by support'};
 

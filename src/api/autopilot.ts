@@ -1,4 +1,5 @@
-// The daily autopilot (backend docs/AUTOPILOT.md, API group L).
+// The daily autopilots (backend docs/AUTOPILOT.md and docs/AUTOPILOT_QUIZ.md, API group L): the
+// legends Reels and the sports quiz, each with its own settings and runs.
 
 import {useMutation, useQuery, useQueryClient} from '@tanstack/react-query';
 import {api} from './client';
@@ -29,6 +30,12 @@ export type AutopilotSettings = {
   visibility: Visibility;
   /** The start of the last scheduled time that was handled. */
   lastSlotAt: string | null;
+  /** The YouTube playlist each published Short is added to; empty: none. */
+  playlistTitle: string;
+  /** The playlist made for it, once the first Short is added. */
+  playlist: {id: string; url: string} | null;
+  /** Whether the YouTube connection may change playlists (older connections must reconnect). */
+  playlistAllowed: boolean;
 };
 
 export type AutopilotTopic = {
@@ -46,8 +53,11 @@ export type AutopilotTopic = {
 };
 
 export type AutopilotState = {settings: AutopilotSettings; queue: AutopilotTopic[]; runs: AutopilotTopic[]};
+export type QuizState = {settings: AutopilotSettings; runs: AutopilotTopic[]};
+export type SettingsChange = Partial<Omit<AutopilotSettings, 'lastSlotAt' | 'playlist' | 'playlistAllowed'>>;
 
 const KEY = ['autopilot'] as const;
+const QUIZ_KEY = ['autopilot', 'quiz'] as const;
 const BUSY: TopicStatus[] = ['running', 'publishing'];
 
 /** L1. Polled every 5 s while a Reel is being made or published. */
@@ -60,15 +70,29 @@ export function useAutopilot() {
   });
 }
 
-function useChange<V>(fn: (v: V) => Promise<AutopilotState | void>) {
+/** L9. The quiz autopilot, polled like L1. */
+export function useQuizAutopilot() {
+  return useQuery({
+    queryKey: QUIZ_KEY,
+    queryFn: () => api<QuizState>('/autopilot/quiz'),
+    refetchInterval: (q) => (q.state.data?.runs.some((r) => BUSY.includes(r.status)) ? 5000 : 60_000),
+  });
+}
+
+/** A change to either autopilot. `key` is the one its answer describes; the other is fetched again
+(approve, skip and delete answer with the legends state, whichever kind the run is). */
+function useChange<V, S extends AutopilotState | QuizState>(fn: (v: V) => Promise<S | void>, key: readonly string[] = KEY) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: fn,
     // A refusal can change things too (a failed start, a Reel sent back to be made again): BUG-095.
+    // KEY is a prefix of QUIZ_KEY, so both are fetched again.
     onError: () => void qc.invalidateQueries({queryKey: KEY}),
     onSuccess: (state) => {
-      if (state) qc.setQueryData(KEY, state);
-      else void qc.invalidateQueries({queryKey: KEY});
+      if (state) {
+        qc.setQueryData(key, state);
+        void qc.invalidateQueries({queryKey: key === KEY ? QUIZ_KEY : KEY, exact: true});
+      } else void qc.invalidateQueries({queryKey: KEY});
       void qc.invalidateQueries({queryKey: ['projects']});
       void qc.invalidateQueries({queryKey: ['credits']});
     },
@@ -76,9 +100,16 @@ function useChange<V>(fn: (v: V) => Promise<AutopilotState | void>) {
 }
 
 export const useUpdateAutopilot = () =>
-  useChange((body: Partial<Omit<AutopilotSettings, 'lastSlotAt'>>) =>
-    api<AutopilotState>('/autopilot', {method: 'PATCH', body}),
-  );
+  useChange((body: SettingsChange) => api<AutopilotState>('/autopilot', {method: 'PATCH', body}));
+
+/** L10. Only the settings the quiz has: no tone, length or refill. */
+export type QuizChange = Pick<SettingsChange, 'enabled' | 'mode' | 'runHoursUtc' | 'mix' | 'visibility' | 'playlistTitle'>;
+
+export const useUpdateQuiz = () =>
+  useChange((body: QuizChange) => api<QuizState>('/autopilot/quiz', {method: 'PATCH', body}), QUIZ_KEY);
+
+/** L11. A quiz now. */
+export const useRunQuiz = () => useChange(() => api<QuizState>('/autopilot/quiz/run', {method: 'POST'}), QUIZ_KEY);
 
 export const useAddTopic = () =>
   useChange((body: {category: Category; subject: string; angle: string}) =>
