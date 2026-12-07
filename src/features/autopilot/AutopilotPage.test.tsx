@@ -28,6 +28,7 @@ const SETTINGS: AutopilotSettings = {
   playlist: null,
   playlistAllowed: true,
   narrator: '',
+  statsAllowed: true,
 };
 
 function topic(n: number, over: Partial<AutopilotTopic> = {}): AutopilotTopic {
@@ -43,6 +44,7 @@ function topic(n: number, over: Partial<AutopilotTopic> = {}): AutopilotTopic {
     video: null,
     url: null,
     title: null,
+    stats: null,
     ...over,
   };
 }
@@ -1458,5 +1460,178 @@ describe('the narrator: edge cases (added by the Tester)', () => {
     // the old text back.
     await waitFor(() => expect(box()).toHaveValue('New voice, saved on another device.'));
     expect(saveButton()).not.toBeInTheDocument();
+  });
+});
+
+
+describe('autopilot: the watch numbers of published Shorts (I-7)', () => {
+  const STATS = {
+    views: 12345,
+    likes: 410,
+    comments: 37,
+    engagedPercent: 68,
+    watchedPercent: 74,
+    watchedSeconds: 22,
+    shares: 9,
+    subscribersGained: 4,
+    through: '2026-12-06',
+    refreshedAt: '2026-12-07T06:35:00Z',
+  };
+
+  it('shows views, likes, comments and how much people watched', async () => {
+    setup({runs: [aRun(1, 'published', {subject: 'Zico', url: 'https://youtu.be/x', stats: STATS})]});
+    open();
+    await loaded();
+    const runs = within(runsSection());
+    expect(runs.getByText('12,345 views · 410 likes · 37 comments')).toBeInTheDocument();
+    expect(runs.getByText('68% engaged · 74% watched on average (22 s) · 9 shares · 4 new subscribers')).toBeInTheDocument();
+    expect(screen.queryByText(/one more permission/)).not.toBeInTheDocument();
+  });
+
+  it('says when the numbers will come', async () => {
+    const early = {...STATS, engagedPercent: null, watchedPercent: null, watchedSeconds: null, shares: null, subscribersGained: null, through: null};
+    setup({runs: [aRun(1, 'published', {stats: null}), aRun(2, 'published', {stats: early})]});
+    open();
+    await loaded();
+    const runs = within(runsSection());
+    expect(runs.getByText('No numbers yet: they are read from YouTube every 6 hours.')).toBeInTheDocument();
+    expect(runs.getByText('Watch numbers come 2 to 3 days after posting.')).toBeInTheDocument();
+  });
+
+  it('asks an older connection to reconnect, and shows the numbers it has', async () => {
+    const basic = {...STATS, engagedPercent: null, watchedPercent: null, watchedSeconds: null, shares: null, subscribersGained: null, through: null};
+    setup({settings: {statsAllowed: false}, runs: [aRun(1, 'published', {stats: basic})]});
+    open();
+    await loaded();
+    const runs = within(runsSection());
+    expect(runs.getByText(/To see how much of each Short people watch, YouTube needs one more permission/)).toBeInTheDocument();
+    expect(runs.getByRole('link', {name: 'Reconnect YouTube'})).toHaveAttribute('href', '/app/settings?tab=youtube');
+    expect(runs.getByText('12,345 views · 410 likes · 37 comments')).toBeInTheDocument();
+    expect(runs.queryByText(/2 to 3 days/)).not.toBeInTheDocument();
+  });
+
+  it('runs that are not published show no numbers', async () => {
+    setup({runs: [aRun(1, 'failed', {error: 'Old'}), aRun(2, 'skipped')]});
+    open();
+    await loaded();
+    expect(within(runsSection()).queryByText(/views|No numbers yet/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/one more permission/)).not.toBeInTheDocument();
+  });
+
+  it('hidden likes are left out', async () => {
+    setup({runs: [aRun(1, 'published', {stats: {...STATS, likes: null}})]});
+    open();
+    await loaded();
+    expect(within(runsSection()).getByText('12,345 views · 37 comments')).toBeInTheDocument();
+  });
+});
+
+// ---------------------------------------------------------------- added by the Tester: the watch numbers (I-7)
+
+describe('autopilot: the watch numbers, edge cases (added by the Tester)', () => {
+  const FULL = {
+    views: 1234567,
+    likes: 0,
+    comments: 1000,
+    engagedPercent: 0,
+    watchedPercent: 112,
+    watchedSeconds: null,
+    shares: 0,
+    subscribersGained: 0,
+    through: '2026-12-06',
+    refreshedAt: '2026-12-07T06:35:00Z',
+  };
+  const BASIC = {...FULL, views: 5, likes: 3, comments: 0, engagedPercent: null, watchedPercent: null, watchedSeconds: null, shares: null, subscribersGained: null, through: null};
+  const notice = () => screen.queryByText(/YouTube needs one more permission/);
+
+  it('formats large numbers with separators and keeps zeros for views, likes and comments', async () => {
+    setup({runs: [aRun(1, 'published', {stats: FULL})]});
+    open();
+    await loaded();
+    const runs = within(runsSection());
+    expect(runs.getByText('1,234,567 views · 0 likes · 1,000 comments')).toBeInTheDocument();
+    // No seconds: no "(… s)"; zero shares and subscribers are left out.
+    expect(runs.getByText('0% engaged · 112% watched on average')).toBeInTheDocument();
+    expect(runs.queryByText(/shares|new subscribers/)).not.toBeInTheDocument();
+    expect(runs.queryByText(/2 to 3 days/)).not.toBeInTheDocument();
+  });
+
+  it('only the views known: the other counts are left out, with the 2 to 3 days line', async () => {
+    setup({runs: [aRun(1, 'published', {stats: {...BASIC, likes: null, comments: null}})]});
+    open();
+    await loaded();
+    const runs = within(runsSection());
+    expect(runs.getByText('5 views')).toBeInTheDocument();
+    expect(runs.getByText('Watch numbers come 2 to 3 days after posting.')).toBeInTheDocument();
+  });
+
+  it('a backend without statsAllowed is treated as allowed: no reconnect notice', async () => {
+    setup({settings: {statsAllowed: undefined}, runs: [aRun(1, 'published', {stats: BASIC})]});
+    open();
+    await loaded();
+    expect(within(runsSection()).getByText('Watch numbers come 2 to 3 days after posting.')).toBeInTheDocument();
+    expect(notice()).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['no channel', false as const],
+    ['a channel that needs reconnecting', 'expired' as const],
+  ])('with %s: no reconnect notice and no "2 to 3 days" promise, the numbers it has still show', async (_name, connected) => {
+    setup({connected, settings: {statsAllowed: false}, runs: [aRun(1, 'published', {stats: BASIC})]});
+    open();
+    await loaded();
+    const runs = within(runsSection());
+    expect(runs.getByText('5 views · 3 likes · 0 comments')).toBeInTheDocument();
+    expect(notice()).not.toBeInTheDocument();
+    expect(runs.queryByText(/2 to 3 days/)).not.toBeInTheDocument();
+  });
+
+  it('without the permission but nothing published yet: no reconnect notice', async () => {
+    setup({settings: {statsAllowed: false}, runs: [aRun(1, 'failed', {error: 'Old'}), aRun(2, 'skipped'), aRun(3, 'running')]});
+    open();
+    await loaded();
+    expect(screen.getByRole('region', {name: 'Runs'})).toBeInTheDocument();
+    expect(notice()).not.toBeInTheDocument();
+  });
+
+  it('the reconnect notice shows once, above the runs, however many are published', async () => {
+    setup({settings: {statsAllowed: false}, runs: [aRun(1, 'published', {stats: BASIC}), aRun(2, 'published', {stats: null}), aRun(3, 'failed', {error: 'Old'})]});
+    open();
+    await loaded();
+    const runs = within(runsSection());
+    expect(runs.getAllByText(/YouTube needs one more permission/)).toHaveLength(1);
+    expect(runs.getByText(/No numbers yet/)).toBeInTheDocument(); // the run not fetched yet
+    const list = runs.getByRole('list');
+    const text = runs.getByText(/YouTube needs one more permission/);
+    expect(text.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('the quiz tab shows its runs’ numbers and the reconnect notice too', async () => {
+    setupQuiz({settings: {statsAllowed: false}, runs: [aRun(4, 'published', {subject: 'Football quiz', stats: {...BASIC, views: 2500}})]});
+    openQuiz();
+    await quizLoaded();
+    const runs = within(runsSection());
+    expect(runs.getByText('2,500 views · 3 likes · 0 comments')).toBeInTheDocument();
+    expect(runs.getByRole('link', {name: 'Reconnect YouTube'})).toHaveAttribute('href', '/app/settings?tab=youtube');
+  });
+
+  it('the quiz tab with the permission shows the watch numbers and no notice', async () => {
+    setupQuiz({runs: [aRun(4, 'published', {subject: 'Football quiz', stats: {...FULL, watchedSeconds: 41, shares: 2, subscribersGained: 3}})]});
+    openQuiz();
+    await quizLoaded();
+    expect(within(runsSection()).getByText('0% engaged · 112% watched on average (41 s) · 2 shares · 3 new subscribers')).toBeInTheDocument();
+    expect(notice()).not.toBeInTheDocument();
+  });
+});
+
+describe('autopilot: the watch numbers, wording (added by the Tester)', () => {
+  it('one of a thing is written in the singular', async () => {
+    const one = {views: 1, likes: 1, comments: 1, engagedPercent: 50, watchedPercent: 60, watchedSeconds: 1, shares: 1, subscribersGained: 1, through: '2026-12-06', refreshedAt: '2026-12-07T06:35:00Z'};
+    setup({runs: [aRun(1, 'published', {stats: one})]});
+    open();
+    await loaded();
+    const runs = within(runsSection());
+    expect(runs.getByText('1 view · 1 like · 1 comment')).toBeInTheDocument();
+    expect(runs.getByText('50% engaged · 60% watched on average (1 s) · 1 share · 1 new subscriber')).toBeInTheDocument();
   });
 });

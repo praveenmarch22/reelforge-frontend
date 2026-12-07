@@ -38,6 +38,24 @@ export type AutopilotSettings = {
   playlistAllowed: boolean;
   /** Legends only: the channel's narrator, given to every script (docs/AUTOPILOT_IDENTITY.md, I-1). */
   narrator?: string;
+  /** Whether the YouTube connection may read the watch numbers (I-7; older connections must reconnect). */
+  statsAllowed?: boolean;
+};
+
+/** A published Short's numbers (docs/AUTOPILOT_IDENTITY.md, I-7). The watch numbers are null until
+ * YouTube has them (2 to 3 days) or without the Analytics permission. */
+export type RunStats = {
+  views: number | null;
+  likes: number | null;
+  comments: number | null;
+  engagedPercent: number | null;
+  watchedPercent: number | null;
+  watchedSeconds: number | null;
+  shares: number | null;
+  subscribersGained: number | null;
+  /** The last day the watch numbers cover. */
+  through: string | null;
+  refreshedAt: string;
 };
 
 export type AutopilotTopic = {
@@ -52,11 +70,15 @@ export type AutopilotTopic = {
   video: {url: string; downloadUrl: string; durationSeconds: number | null; sizeBytes: number | null} | null;
   url: string | null;
   title: string | null;
+  /** Published runs: null until the numbers are first fetched (every 6 hours). */
+  stats?: RunStats | null;
 };
 
 export type AutopilotState = {settings: AutopilotSettings; queue: AutopilotTopic[]; runs: AutopilotTopic[]};
 export type QuizState = {settings: AutopilotSettings; runs: AutopilotTopic[]};
-export type SettingsChange = Partial<Omit<AutopilotSettings, 'lastSlotAt' | 'playlist' | 'playlistAllowed'>>;
+export type SettingsChange = Partial<
+  Omit<AutopilotSettings, 'lastSlotAt' | 'playlist' | 'playlistAllowed' | 'statsAllowed'>
+>;
 
 const KEY = ['autopilot'] as const;
 const QUIZ_KEY = ['autopilot', 'quiz'] as const;

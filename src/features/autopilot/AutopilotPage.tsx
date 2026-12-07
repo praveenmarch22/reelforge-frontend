@@ -15,6 +15,7 @@ import {
   useUpdateQuiz,
   type AutopilotSettings,
   type AutopilotTopic,
+  type RunStats,
   type Category,
   type QuizChange,
 } from '@/api/autopilot';
@@ -177,7 +178,7 @@ function LegendsTab() {
         <div className="min-w-0 space-y-6">
           <WaitingList waiting={waiting} />
           <Queue queue={queue} />
-          <Runs runs={others} />
+          <Runs runs={others} statsAllowed={connected && settings.statsAllowed !== false} connected={connected} />
         </div>
         <SettingsPanel
           label="Autopilot"
@@ -307,7 +308,7 @@ function QuizTab() {
         <div className="min-w-0 space-y-6">
           <WaitingList waiting={waiting} />
           {others.length ? (
-            <Runs runs={others} />
+            <Runs runs={others} statsAllowed={connected && settings.statsAllowed !== false} connected={connected} />
           ) : (
             <section className="glass p-5">
               <p className="text-sm text-muted">
@@ -816,9 +817,41 @@ function WaitingRun({run, onRefused}: {run: AutopilotTopic; onRefused: (message:
   );
 }
 
-function Runs({runs}: {runs: AutopilotTopic[]}) {
+/** "1 view", "2 views", "1,234 views". */
+const count = (n: number, one: string, many: string) => `${n.toLocaleString('en')} ${n === 1 ? one : many}`;
+
+/** A published Short's numbers, in one line (I-7). */
+export function RunNumbers({stats, statsAllowed}: {stats: RunStats | null | undefined; statsAllowed: boolean}) {
+  if (!stats) return <p className="text-xs text-muted">No numbers yet: they are read from YouTube every 6 hours.</p>;
+  const parts: string[] = [];
+  if (stats.views !== null) parts.push(count(stats.views, 'view', 'views'));
+  if (stats.likes !== null) parts.push(count(stats.likes, 'like', 'likes'));
+  if (stats.comments !== null) parts.push(count(stats.comments, 'comment', 'comments'));
+  const watched: string[] = [];
+  if (stats.engagedPercent !== null) watched.push(`${stats.engagedPercent}% engaged`);
+  if (stats.watchedPercent !== null) {
+    watched.push(
+      `${stats.watchedPercent}% watched on average${stats.watchedSeconds !== null ? ` (${stats.watchedSeconds} s)` : ''}`,
+    );
+  }
+  if (stats.shares) watched.push(count(stats.shares, 'share', 'shares'));
+  if (stats.subscribersGained) watched.push(count(stats.subscribersGained, 'new subscriber', 'new subscribers'));
+  return (
+    <div className="text-xs">
+      {parts.length ? <p className="text-white/80">{parts.join(' · ')}</p> : null}
+      {watched.length ? (
+        <p className="text-emerald-200/90">{watched.join(' · ')}</p>
+      ) : statsAllowed ? (
+        <p className="text-muted">Watch numbers come 2 to 3 days after posting.</p>
+      ) : null}
+    </div>
+  );
+}
+
+function Runs({runs, statsAllowed, connected}: {runs: AutopilotTopic[]; statsAllowed: boolean; connected: boolean}) {
   const remove = useDeleteTopic();
   if (!runs.length) return null;
+  const published = runs.some((r) => r.status === 'published');
   return (
     <section className="glass p-5" aria-labelledby="runs-title">
       <h2 id="runs-title" className="flex items-center gap-2 text-lg font-semibold">
@@ -829,6 +862,21 @@ function Runs({runs}: {runs: AutopilotTopic[]}) {
           {errorText(remove.error, 'It wasn’t removed.')}
         </Notice>
       ) : null}
+      {connected && published && !statsAllowed ? (
+        <Notice className="mt-3">
+          To see how much of each Short people watch, YouTube needs one more permission.{' '}
+          <Link to="/app/settings?tab=youtube" className="underline">
+            Reconnect YouTube
+          </Link>{' '}
+          once: press Change channel there and choose the same channel. Until then you see views, likes and comments.
+        </Notice>
+      ) : null}
+      {runs.some((r) => r.stats?.watchedPercent != null || r.stats?.engagedPercent != null) ? (
+        <p className="mt-2 text-xs text-muted">
+          Engaged: the share of views that went past the first moment instead of swiping on. Watched: how much of the
+          Short people saw on average.
+        </p>
+      ) : null}
       <ul className="mt-3 divide-y divide-line/60">
         {runs.map((r) => (
           <li key={r.id} className="flex flex-wrap items-center gap-3 py-2.5 text-sm">
@@ -836,6 +884,7 @@ function Runs({runs}: {runs: AutopilotTopic[]}) {
             <div className="min-w-0 flex-1">
               <p className="truncate font-medium">{r.title ?? r.subject}</p>
               {r.error ? <p className="text-xs text-red-300">{r.error}</p> : <p className="truncate text-xs text-muted">{r.angle}</p>}
+              {r.status === 'published' ? <RunNumbers stats={r.stats} statsAllowed={statsAllowed} /> : null}
             </div>
             <span
               className={cn(
