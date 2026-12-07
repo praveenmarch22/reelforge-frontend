@@ -27,6 +27,7 @@ const SETTINGS: AutopilotSettings = {
   playlistTitle: 'Sports Legends',
   playlist: null,
   playlistAllowed: true,
+  narrator: '',
 };
 
 function topic(n: number, over: Partial<AutopilotTopic> = {}): AutopilotTopic {
@@ -707,7 +708,7 @@ describe('autopilot: Suggest topics', () => {
 
 describe('autopilot: adding and removing topics', () => {
   const legend = () => within(queueSection()).getByLabelText('Legend');
-  const story = () => within(queueSection()).getByLabelText('The story, in one line');
+  const story = () => within(queueSection()).getByLabelText('The story and your take, in one line');
   const sport = () => within(queueSection()).getByLabelText('Sport');
   const addButton = () => within(queueSection()).getByRole('button', {name: 'Add to the queue'});
   const adds = () => api.calls('POST /autopilot/topics').map((r) => r.body);
@@ -1370,5 +1371,92 @@ describe('autopilot: the playlist', () => {
     open();
     await loaded();
     expect(within(panel()).queryByText(/YouTube needs one more permission/)).not.toBeInTheDocument();
+  });
+});
+
+describe('the narrator (docs/AUTOPILOT_IDENTITY.md, I-1)', () => {
+  it('is shown, saved trimmed with its line breaks, and only offers Save when changed', async () => {
+    setup({settings: {narrator: 'A warm storyteller.'}});
+    open();
+    await loaded();
+    const box = within(panel()).getByLabelText('Narrator');
+    expect(box).toHaveValue('A warm storyteller.');
+    expect(box).toHaveAttribute('maxLength', '500');
+    expect(within(panel()).queryByRole('button', {name: 'Save'})).not.toBeInTheDocument();
+    await userEvent.clear(box);
+    await userEvent.type(box, '  Calm and proud.{enter}Signs off: see you at the next legend.  ');
+    await userEvent.click(within(panel()).getByRole('button', {name: 'Save'}));
+    await waitFor(() => expect(patches()).toEqual([{narrator: 'Calm and proud.\nSigns off: see you at the next legend.'}]));
+    await waitFor(() => expect(within(panel()).queryByRole('button', {name: 'Save'})).not.toBeInTheDocument());
+  });
+
+  it('the quiz tab has no narrator', async () => {
+    setupQuiz();
+    openQuiz();
+    await quizLoaded();
+    expect(within(quizPanel()).queryByLabelText('Narrator')).not.toBeInTheDocument();
+  });
+});
+
+describe('the narrator: edge cases (added by the Tester)', () => {
+  const box = () => within(panel()).getByLabelText('Narrator');
+  const saveButton = () => within(panel()).queryByRole('button', {name: 'Save'});
+
+  it('spaces added around the saved text are not a change; emptying the box is, and clears it', async () => {
+    setup({settings: {narrator: 'A warm storyteller.'}});
+    open();
+    await loaded();
+
+    await userEvent.type(box(), '   ');
+    await userEvent.type(box(), '{Home}  ');
+    expect(saveButton()).not.toBeInTheDocument();
+
+    await userEvent.clear(box());
+    await userEvent.click(saveButton()!);
+    await waitFor(() => expect(patches()).toEqual([{narrator: ''}]));
+    await waitFor(() => expect(saveButton()).not.toBeInTheDocument());
+    expect(box()).toHaveValue('');
+  });
+
+  it('an empty narrator, or a server that sends none, shows an empty box and no Save', async () => {
+    setup({settings: {narrator: undefined}});
+    open();
+    await loaded();
+    expect(box()).toHaveValue('');
+    expect(box()).toHaveAttribute('placeholder', expect.stringMatching(/catchphrase/));
+    expect(saveButton()).not.toBeInTheDocument();
+  });
+
+  it('a narrator the server refuses shows the reason and keeps what was typed', async () => {
+    setup();
+    api.on('PATCH /autopilot', () =>
+      apiError(400, 'validation_error', 'Some details need another look.', {fields: {narrator: 'Use 500 characters or fewer'}}),
+    );
+    open();
+    await loaded();
+
+    await userEvent.type(box(), 'Calm and proud.');
+    await userEvent.click(saveButton()!);
+
+    expect(await within(panel()).findByRole('alert')).toHaveTextContent('Use 500 characters or fewer');
+    expect(box()).toHaveValue('Calm and proud.');
+    expect(saveButton()).toBeInTheDocument();
+  });
+
+  it('a narrator changed elsewhere is shown when the page reads the state again', async () => {
+    setup({settings: {narrator: 'Old voice.'}, runs: [aRun(5, 'running')]});
+    vi.useFakeTimers({shouldAdvanceTime: true});
+    open();
+    await loaded();
+    expect(box()).toHaveValue('Old voice.');
+
+    server = {...server, settings: {...server.settings, narrator: 'New voice, saved on another device.'}};
+    await act(() => vi.advanceTimersByTimeAsync(5500));
+    await waitFor(() => expect(reads()).toBe(2));
+
+    // Like the playlist name: the box follows the saved text, and offers no Save that would put
+    // the old text back.
+    await waitFor(() => expect(box()).toHaveValue('New voice, saved on another device.'));
+    expect(saveButton()).not.toBeInTheDocument();
   });
 });

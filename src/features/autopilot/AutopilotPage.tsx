@@ -226,9 +226,59 @@ function LegendsTab() {
               ))}
             </div>
           </fieldset>
+          <NarratorField
+            key={settings.narrator ?? ''}
+            narrator={settings.narrator ?? ''}
+            saving={update.isPending && update.variables?.narrator !== undefined}
+            onSave={(narrator) => update.mutate({narrator})}
+          />
         </SettingsPanel>
       </div>
     </>
+  );
+}
+
+export const NARRATOR_MAX = 500;
+
+/** I-1: who tells the stories. Every script is written in this voice, so the channel sounds like
+ * one person rather than a template. */
+function NarratorField({narrator, saving, onSave}: {narrator: string; saving: boolean; onSave: (text: string) => void}) {
+  const [draft, setDraft] = useState(narrator);
+  const changed = draft.trim() !== narrator;
+  return (
+    <fieldset>
+      <legend className="mb-1.5 text-xs font-medium uppercase tracking-wider text-muted">Narrator</legend>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (changed) onSave(draft.trim());
+        }}
+      >
+        <textarea
+          aria-label="Narrator"
+          aria-describedby="narrator-hint"
+          className="min-h-24 w-full resize-y rounded-lg border border-line bg-white/[0.04] px-2 py-2 text-sm leading-relaxed"
+          value={draft}
+          maxLength={NARRATOR_MAX}
+          placeholder="Who tells the stories: their personality, a short catchphrase, how they sign off."
+          onChange={(e) => setDraft(e.target.value)}
+        />
+        <div className="mt-1.5 flex items-start justify-between gap-2">
+          <p id="narrator-hint" className="text-xs text-muted">
+            Every script is written in this voice, so your channel sounds like one person. Keep the catchphrase and
+            sign-off short: they use the Short’s time. Don’t name or imitate a real person. Facts always come first.{' '}
+            <span aria-live="polite">
+              {draft.length}/{NARRATOR_MAX}
+            </span>
+          </p>
+          {changed ? (
+            <Button type="submit" size="sm" loading={saving}>
+              Save
+            </Button>
+          ) : null}
+        </div>
+      </form>
+    </fieldset>
   );
 }
 
@@ -685,12 +735,13 @@ function Queue({queue}: {queue: AutopilotTopic[]}) {
         <Input label="Legend" value={subject} maxLength={80} placeholder="Ayrton Senna" onChange={(e) => setSubject(e.target.value)} />
         <Input
           className="sm:col-span-2"
-          label="The story, in one line"
+          label="The story and your take, in one line"
           value={angle}
           maxLength={160}
-          placeholder="The opening lap at Donington in 1993"
+          placeholder="Three World Cups by 29, and nobody will ever match it"
           onChange={(e) => setAngle(e.target.value)}
         />
+        <p className="-mt-2 text-xs text-muted sm:col-span-2">Your take becomes the narrator’s opinion in the Short.</p>
         <div className="sm:col-span-2">
           <Button type="submit" size="sm" loading={add.isPending} disabled={!subject.trim() || !angle.trim()}>
             Add to the queue

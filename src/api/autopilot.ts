@@ -36,6 +36,8 @@ export type AutopilotSettings = {
   playlist: {id: string; url: string} | null;
   /** Whether the YouTube connection may change playlists (older connections must reconnect). */
   playlistAllowed: boolean;
+  /** Legends only: the channel's narrator, given to every script (docs/AUTOPILOT_IDENTITY.md, I-1). */
+  narrator?: string;
 };
 
 export type AutopilotTopic = {
