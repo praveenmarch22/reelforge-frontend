@@ -8,7 +8,7 @@ import {dirname, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {describe, expect, it} from 'vitest';
 
-const FILES = ['Reel.tsx', 'Scene.tsx', 'Captions.tsx', 'types.ts', 'util.ts'];
+const FILES = ['Reel.tsx', 'Scene.tsx', 'Captions.tsx', 'QuizCard.tsx', 'Signature.tsx', 'types.ts', 'util.ts'];
 const here = dirname(fileURLToPath(import.meta.url));
 const renderer = resolve(here, '../../../backend/renderer/src');
 const read = (path: string) => readFileSync(path, 'utf8').replace(/\r\n/g, '\n');

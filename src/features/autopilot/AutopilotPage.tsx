@@ -741,7 +741,7 @@ function Queue({queue}: {queue: AutopilotTopic[]}) {
           placeholder="Three World Cups by 29, and nobody will ever match it"
           onChange={(e) => setAngle(e.target.value)}
         />
-        <p className="-mt-2 text-xs text-muted sm:col-span-2">Your take becomes the narrator’s opinion in the Short.</p>
+        <p className="-mt-2 text-xs text-muted sm:col-span-2">Your take becomes the narrator’s opinion in the Short. A year written here goes on the opening card when the script says it too.</p>
         <div className="sm:col-span-2">
           <Button type="submit" size="sm" loading={add.isPending} disabled={!subject.trim() || !angle.trim()}>
             Add to the queue
